@@ -12,14 +12,33 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Validate release tag
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_VERSION" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo "Invalid image version: $RELEASE_VERSION"
+            exit 1
+          fi
+          git check-ref-format "refs/tags/$RELEASE_VERSION"
+          REMOTE_TAG=$(git ls-remote --tags origin "refs/tags/$RELEASE_VERSION")
+          if [[ -n "$REMOTE_TAG" ]]; then
+            git fetch --no-tags origin "refs/tags/$RELEASE_VERSION:refs/tags/$RELEASE_VERSION"
+            if [[ "$(git rev-list -n 1 "$RELEASE_VERSION")" != "$(git rev-parse HEAD)" ]]; then
+              echo "Release tag already points to a different commit: $RELEASE_VERSION"
+              exit 1
+            fi
+          fi
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
@@ -40,12 +59,20 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build protocol simulation image
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
         run: ./scripts/build-image.sh "$RELEASE_VERSION"
 
       - name: Push protocol simulation image
-        run: docker push "veydeck/protocol-simulation:${{ inputs.version }}"
+        run: docker push "veydeck/protocol-simulation:$RELEASE_VERSION"
+
+      - name: Ensure release tag
+        shell: bash
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$RELEASE_VERSION"; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag --annotate "$RELEASE_VERSION" --message "Release $RELEASE_VERSION"
+          fi
+          git push origin "refs/tags/$RELEASE_VERSION"
 
       - name: Sync Docker Hub README
         uses: peter-evans/dockerhub-description@v5
