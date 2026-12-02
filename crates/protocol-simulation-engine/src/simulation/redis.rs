@@ -1,6 +1,6 @@
 //! Redis 协议仿真运行器。
 
-use super::common::{SimLogDraft, report_sim_log_async};
+use super::common::{PasswordAuthenticationReporter, SimLogDraft, report_sim_log_async};
 use super::config::SimRedisConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -183,7 +183,9 @@ fn redis_response_for_command(
         );
     }
 
-    if let Some((response, event_type)) = redis_custom_response(config, command) {
+    if let Some((response, event_type)) =
+        redis_custom_response(config, command).filter(|_| command.name != "AUTH")
+    {
         return (response, event_type);
     }
 
@@ -194,6 +196,9 @@ fn redis_response_for_command(
         _ => true,
     };
     if !valid_arity {
+        if command.name == "AUTH" {
+            *authed = false;
+        }
         return (
             redis_error(&format!(
                 "ERR wrong number of arguments for '{}' command",
@@ -212,19 +217,26 @@ fn redis_response_for_command(
             (response, "redis_command".to_string())
         }
         "AUTH" => {
+            *authed = false;
             if !require_auth {
-                *authed = true;
-                return (redis_simple("OK"), "redis_command".to_string());
+                return (
+                    redis_error(
+                        "ERR AUTH called without any password configured for the default user",
+                    ),
+                    "auth_attempt".into(),
+                );
             }
             let expected = config.password.as_deref().unwrap_or("redis");
             let provided = command.args.last().map(String::as_str).unwrap_or_default();
-            if provided == expected {
-                *authed = true;
-                (redis_simple("OK"), "redis_command".to_string())
+            let user_matches = command.args.len() == 1
+                || command.args.first().is_some_and(|user| user == "default");
+            *authed = user_matches && provided == expected;
+            if *authed {
+                (redis_simple("OK"), "auth_attempt".into())
             } else {
                 (
-                    redis_error("ERR invalid password"),
-                    "exploit_attempt".to_string(),
+                    redis_error("WRONGPASS invalid username-password pair or user is disabled."),
+                    "auth_attempt".into(),
                 )
             }
         }
@@ -268,7 +280,7 @@ fn redis_response_for_command(
 /// 处理单个 Redis 仿真 TCP 连接。
 async fn handle_redis_connection(
     ctx: Arc<RedisSimulationContext>,
-    mut stream: tokio::net::TcpStream,
+    mut stream: crate::simulation::transport::TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let client_ip = peer.ip().to_string();
@@ -285,6 +297,8 @@ async fn handle_redis_connection(
         detail_summary: "Redis client connected".to_string(),
         payload_hex: None,
     };
+    let authentication =
+        PasswordAuthenticationReporter::new(ctx.callback_url.clone(), connection_draft.clone());
     report_sim_log_async(ctx.callback_url.clone(), connection_draft);
 
     let mut buffer = vec![0_u8; 4096];
@@ -304,19 +318,33 @@ async fn handle_redis_connection(
         while let Some((command, consumed)) = parse_redis_command(&pending)? {
             let (response, event_type) =
                 redis_response_for_command(&ctx.config, &command, &mut authed);
-            report_sim_log_async(
-                ctx.callback_url.clone(),
-                SimLogDraft {
-                    rule_id: ctx.rule_id.clone(),
-                    node_id: ctx.node_id.clone(),
-                    client_ip: client_ip.clone(),
-                    client_port,
-                    server_port: ctx.port,
-                    event_type,
-                    detail_summary: format!("Redis command: {}", command.name),
-                    payload_hex: Some(super::common::encode_hex(&pending[..consumed.min(512)])),
-                },
-            );
+            if command.name == "AUTH" {
+                let supplied = match command.args.as_slice() {
+                    [password] => Some(("default", password.as_bytes())),
+                    [username, password] => Some((username.as_str(), password.as_bytes())),
+                    _ => None,
+                };
+                authentication.record(
+                    "redis_password",
+                    supplied.map(|(user, _)| user),
+                    supplied.map(|(_, password)| password),
+                    response == b"+OK\r\n",
+                );
+            } else {
+                report_sim_log_async(
+                    ctx.callback_url.clone(),
+                    SimLogDraft {
+                        rule_id: ctx.rule_id.clone(),
+                        node_id: ctx.node_id.clone(),
+                        client_ip: client_ip.clone(),
+                        client_port,
+                        server_port: ctx.port,
+                        event_type,
+                        detail_summary: format!("Redis command: {}", command.name),
+                        payload_hex: Some(super::common::encode_hex(&pending[..consumed.min(512)])),
+                    },
+                );
+            }
             stream.write_all(&response).await?;
             pending.drain(..consumed);
         }
@@ -334,7 +362,7 @@ pub async fn start_redis_simulation(
     callback_url: String,
     node_id: String,
     config: SimRedisConfig,
-    listener: tokio::net::TcpListener,
+    listener: crate::simulation::transport::TcpListener,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let ctx = Arc::new(RedisSimulationContext {
@@ -441,6 +469,44 @@ mod tests {
                 .starts_with(b"$")
         );
     }
+    #[test]
+    fn failed_reauthentication_revokes_authorization_and_checks_acl_identity() {
+        let config = SimRedisConfig {
+            require_auth: Some(true),
+            password: Some("secret".into()),
+            ..Default::default()
+        };
+        for args in [vec!["bad"], vec!["other", "secret"], vec![]] {
+            let mut authed = true;
+            let command = RedisCommand {
+                name: "AUTH".into(),
+                args: args.into_iter().map(str::to_string).collect(),
+            };
+            assert!(
+                redis_response_for_command(&config, &command, &mut authed)
+                    .0
+                    .starts_with(b"-")
+            );
+            assert!(!authed);
+        }
+        let mut authed = false;
+        let command = RedisCommand {
+            name: "AUTH".into(),
+            args: vec!["default".into(), "secret".into()],
+        };
+        assert_eq!(
+            redis_response_for_command(&config, &command, &mut authed).0,
+            b"+OK\r\n"
+        );
+        assert!(authed);
+        let mut authed = true;
+        assert!(
+            redis_response_for_command(&SimRedisConfig::default(), &command, &mut authed)
+                .0
+                .starts_with(b"-ERR AUTH")
+        );
+    }
+
     #[test]
     fn invalid_get_arity_returns_protocol_error_instead_of_nil() {
         let config = SimRedisConfig::default();

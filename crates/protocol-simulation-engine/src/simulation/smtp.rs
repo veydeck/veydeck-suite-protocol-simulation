@@ -2,13 +2,13 @@
 
 use super::config::SimSmtpConfig;
 use super::mail_common::{
-    MailCredential, credentials_match, custom_response, decode_auth_plain, decode_base64_text,
-    read_line, report_mail_command, report_mail_connection, write_line,
+    MailAuthentication, custom_response, decode_auth_plain, decode_base64_text, read_line,
+    report_mail_command, report_mail_connection, write_line,
 };
+use crate::simulation::transport::{OwnedReadHalf, OwnedWriteHalf};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::BufReader;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
@@ -62,35 +62,53 @@ async fn write_capabilities(
 async fn handle_auth_login(
     reader: &mut BufReader<OwnedReadHalf>,
     writer: &mut OwnedWriteHalf,
-    credentials: &[MailCredential],
     first_arg: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<(String, String)>> {
     let username = if first_arg.is_empty() {
         write_line(writer, "334 VXNlcm5hbWU6").await?;
         let Some(line) = read_line(reader).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        decode_base64_text(&line).unwrap_or_default()
+        match decode_base64_text(&line) {
+            Some(value) => value,
+            None => return Ok(None),
+        }
     } else {
-        decode_base64_text(first_arg).unwrap_or_default()
+        match decode_base64_text(first_arg) {
+            Some(value) => value,
+            None => return Ok(None),
+        }
     };
 
     write_line(writer, "334 UGFzc3dvcmQ6").await?;
     let Some(password_line) = read_line(reader).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let password = decode_base64_text(&password_line).unwrap_or_default();
-    Ok(credentials_match(credentials, &username, &password))
+    Ok(decode_base64_text(&password_line).map(|password| (username, password)))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_smtp_connection(
     ctx: Arc<SmtpContext>,
-    stream: tokio::net::TcpStream,
+    stream: crate::simulation::transport::TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let client_ip = peer.ip().to_string();
     let client_port = peer.port();
+    let authentication = MailAuthentication::new(
+        ctx.callback_url.clone(),
+        super::common::SimLogDraft {
+            rule_id: ctx.rule_id.clone(),
+            node_id: ctx.node_id.clone(),
+            client_ip: client_ip.clone(),
+            client_port,
+            server_port: ctx.port,
+            event_type: "auth_attempt".into(),
+            detail_summary: String::new(),
+            payload_hex: None,
+        },
+    );
+    let mut tls_available = stream.can_upgrade();
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let hostname = ctx
@@ -136,29 +154,53 @@ async fn handle_smtp_connection(
         let upper = command.to_ascii_uppercase();
         let mut event_type = "smtp_command".to_string();
 
+        if upper == "STARTTLS" {
+            if !tls_available {
+                write_line(&mut writer, "454 TLS upgrade unavailable").await?;
+                continue;
+            }
+            write_line(&mut writer, "220 Ready to start TLS").await?;
+            (reader, writer) =
+                crate::simulation::transport::upgrade_buffered(reader, writer).await?;
+            tls_available = false;
+            session = SmtpSession::new(require_auth);
+            continue;
+        }
+
         if let Some((response, custom_event)) = custom_response(
             ctx.config.custom_responses.as_deref(),
             &upper,
             &line,
             "smtp_command",
-        ) {
+        )
+        .filter(|_| upper != "AUTH")
+        {
             event_type = custom_event;
             write_line(&mut writer, response).await?;
         } else {
             match upper.as_str() {
                 "EHLO" | "HELO" => {
                     if upper == "EHLO" {
+                        let mut capabilities = capabilities
+                            .iter()
+                            .filter(|cap| !cap.eq_ignore_ascii_case("STARTTLS"))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if tls_available {
+                            capabilities.push("STARTTLS".into());
+                        }
                         write_capabilities(&mut writer, &hostname, &capabilities).await?;
                     } else {
                         write_line(&mut writer, format!("250 {}", hostname)).await?;
                     }
                 }
                 "AUTH" => {
+                    session.reset_transaction();
                     event_type = "auth_attempt".to_string();
                     let mut parts = args.split_whitespace();
                     let mechanism = parts.next().unwrap_or_default().to_ascii_uppercase();
                     let initial = parts.next().unwrap_or_default();
-                    let ok = match mechanism.as_str() {
+                    let supplied = match mechanism.as_str() {
                         "PLAIN" => {
                             let auth_value = if initial.is_empty() {
                                 write_line(&mut writer, "334 ").await?;
@@ -167,15 +209,15 @@ async fn handle_smtp_connection(
                                 initial.to_string()
                             };
                             decode_auth_plain(&auth_value)
-                                .map(|(user, pass)| credentials_match(credentials, &user, &pass))
-                                .unwrap_or(false)
                         }
-                        "LOGIN" => {
-                            handle_auth_login(&mut reader, &mut writer, credentials, initial)
-                                .await?
-                        }
-                        _ => false,
+                        "LOGIN" => handle_auth_login(&mut reader, &mut writer, initial).await?,
+                        _ => None,
                     };
+                    let ok = authentication.verify(
+                        credentials,
+                        &format!("smtp_{}", mechanism.to_ascii_lowercase()),
+                        supplied,
+                    );
                     session.authed = ok;
                     if ok {
                         write_line(&mut writer, "235 2.7.0 Authentication successful").await?;
@@ -264,6 +306,9 @@ async fn handle_smtp_connection(
             }
         }
 
+        if event_type == "auth_attempt" {
+            continue;
+        }
         report_mail_command(
             &ctx.callback_url,
             &ctx.rule_id,
@@ -289,7 +334,7 @@ pub async fn start_smtp_simulation(
     callback_url: String,
     node_id: String,
     config: SimSmtpConfig,
-    listener: tokio::net::TcpListener,
+    listener: crate::simulation::transport::TcpListener,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let ctx = Arc::new(SmtpContext {

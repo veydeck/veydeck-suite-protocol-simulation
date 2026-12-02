@@ -1,5 +1,7 @@
 //! HTTP 协议仿真运行器。
 
+mod authentication;
+
 use super::common::{SimLogDraft, report_sim_log_async};
 use super::config::SimHttpConfig;
 use axum::{
@@ -27,50 +29,32 @@ struct SimulationContext {
     callback_url: String,
     port: u16,
     config: SimHttpConfig,
+    sessions: tokio::sync::Mutex<std::collections::HashMap<String, authentication::Session>>,
 }
 
-/// 默认高保真的系统登录端伪造 HTML。
+/// 连接级关联标识与实际 TLS 状态。
+#[derive(Clone)]
+struct HttpConnection {
+    session_id: String,
+    encrypted: bool,
+}
+
+/// 默认基础登录页，提交由真实服务端认证处理。
 const DEFAULT_HTML: &str = r#"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <title>Embedded Web Management Console</title>
-    <style>
-        body { background: #121214; color: #e2e2e8; font-family: -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-        .login-box { background: #1a1a1e; padding: 40px; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.5); width: 320px; border: 1px solid #2e2e34; }
-        h2 { margin: 0 0 24px; font-size: 20px; font-weight: 500; text-align: center; color: #3b82f6; }
-        .input-group { margin-bottom: 16px; }
-        label { display: block; margin-bottom: 6px; font-size: 12px; color: #a1a1aa; }
-        input { width: 100%; padding: 10px; border: 1px solid #3f3f46; background: #27272a; border-radius: 4px; color: #fff; box-sizing: border-box; }
-        button { width: 100%; padding: 12px; border: none; background: #3b82f6; color: #fff; font-size: 14px; font-weight: 500; border-radius: 4px; cursor: pointer; margin-top: 8px; }
-        button:hover { background: #2563eb; }
-        .footer { margin-top: 24px; text-align: center; font-size: 11px; color: #71717a; }
-    </style>
-</head>
-<body>
-    <div class="login-box">
-        <h2>Web Management Login</h2>
-        <form onsubmit="event.preventDefault(); alert('Authentication timeout. Please try again.');">
-            <div class="input-group">
-                <label>USERNAME</label>
-                <input type="text" autocomplete="off" placeholder="admin" required />
-            </div>
-            <div class="input-group">
-                <label>PASSWORD</label>
-                <input type="password" required />
-            </div>
-            <button type="submit">Log In</button>
-        </form>
-        <div class="footer">Firmware v4.8.1-release. All rights reserved.</div>
-    </div>
-</body>
-</html>"#;
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service Administration</title>
+<style>body{margin:0;background:#f3f4f6;color:#1f2937;font:14px system-ui,sans-serif;display:grid;min-height:100vh;place-items:center}main{width:min(320px,85vw);padding:28px;background:white;border:1px solid #d1d5db;border-radius:6px}h1{font-size:20px;margin-top:0}label{display:block;margin-top:16px}input{box-sizing:border-box;width:100%;padding:9px;margin-top:6px;border:1px solid #9ca3af;border-radius:4px}button{width:100%;margin-top:20px;padding:10px;background:#334155;color:white;border:0;border-radius:4px}small{display:block;margin-top:20px;color:#64748b}</style></head>
+<body><main data-page="service-login"><h1>Service Administration</h1><p>Sign in to manage internal services.</p>
+<form action="/login" method="post"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="1024">
+<label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">
+<button type="submit">Sign in</button></form><small>Internal services management</small></main></body></html>"#;
 
 /// 核心路由拦截 Handler。
 async fn simulation_handler(
     State(ctx): State<Arc<SimulationContext>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    req: Request,
+    axum::Extension(connection): axum::Extension<HttpConnection>,
+    mut req: Request,
 ) -> impl IntoResponse {
     let method = req.method().as_str().to_uppercase();
     let path = req.uri().path().to_string();
@@ -151,7 +135,11 @@ async fn simulation_handler(
     }
 
     // 2. 无漏洞路径匹配，返回普通 HTTP 仿真服务响应
-    let summary = format!("Normal HTTP access: {} {}", method, path);
+    let summary = format!(
+        "Normal HTTP access: {} {}",
+        method,
+        path.chars().take(256).collect::<String>()
+    );
     let draft = SimLogDraft {
         rule_id: ctx.rule_id.clone(),
         node_id: ctx.node_id.clone(),
@@ -163,6 +151,31 @@ async fn simulation_handler(
         payload_hex: None,
     };
     report_sim_log_async(ctx.callback_url.clone(), draft);
+
+    if let Some(mut response) = authentication::handle(&ctx, addr, &connection, &mut req).await {
+        if let Some(headers) = &ctx.config.headers {
+            for (key, value) in headers {
+                if let (Ok(key), Ok(value)) = (
+                    HeaderName::from_bytes(key.as_bytes()),
+                    HeaderValue::from_str(value),
+                ) && !response.headers().contains_key(&key)
+                {
+                    response.headers_mut().insert(key, value);
+                }
+            }
+        }
+        if let Ok(value) = HeaderValue::from_str(
+            ctx.config
+                .server_header
+                .as_deref()
+                .unwrap_or("nginx/1.24.0"),
+        ) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::SERVER, value);
+        }
+        return response;
+    }
 
     // 返回静态页面内容
     let body_content = ctx
@@ -215,7 +228,7 @@ pub async fn start_http_simulation(
     callback_url: String,
     node_id: String,
     config: SimHttpConfig,
-    listener: tokio::net::TcpListener,
+    listener: crate::simulation::transport::TcpListener,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let ctx = Arc::new(SimulationContext {
@@ -224,6 +237,7 @@ pub async fn start_http_simulation(
         callback_url,
         port,
         config,
+        sessions: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     // 动态组装路由
@@ -245,9 +259,13 @@ pub async fn start_http_simulation(
     tokio::pin!(shutdown_rx);
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = listener.accept(), if connections.len() < 128 => {
                 let (stream, peer) = accepted?;
-                let app = app.clone().layer(axum::Extension(ConnectInfo(peer)));
+                let connection = HttpConnection {
+                    session_id: uuid::Uuid::now_v7().to_string(), encrypted: stream.is_encrypted(),
+                };
+                let app = app.clone().layer(axum::Extension(ConnectInfo(peer)))
+                    .layer(axum::Extension(connection));
                 let mut stop = stop_rx.clone();
                 connections.spawn(async move {
                     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -267,7 +285,14 @@ pub async fn start_http_simulation(
         }
     }
     let _ = stop_tx.send(true);
-    while connections.join_next().await.is_some() {}
+    if tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        connections.abort_all();
+    }
 
     Ok(())
 }

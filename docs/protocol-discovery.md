@@ -1,63 +1,58 @@
-# 协议 Banner 与服务识别验收
+# 协议服务识别与认证验收规范
 
-本套件的 Banner 指协议允许公开的欢迎语、握手版本、服务身份或能力信息。不是所有协议都会在连接建立后主动发送文本，也不是所有协议都公开产品版本。
-
-## 配置契约
-
-- SMTP、POP3、IMAP、FTP 的 `banner` 只填欢迎语正文，状态前缀及 CRLF 由引擎生成。SSH 的 `banner` 填完整的 `SSH-2.0-...` 版本行，不包含 CRLF。Telnet 的 `banner` 填单行欢迎语，协议协商和换行由引擎生成。
-- Redis 无 `banner` 字段，不主动发送欢迎语。使用 `server_version` 配置版本，`INFO` 返回服务身份。`server_info` 覆盖默认信息，显式 `server_version` 对版本有最终优先级，每个字段只返回一次。开启认证时，PING、INFO 和自定义命令均受认证限制，AUTH 除外。
-- LDAP 使用 `base_dn`、`vendor_name`、`vendor_version`，提供匿名 LDAPv3 Bind 和 RootDSE 基础范围搜索。只支持 `(objectClass=*)`；支持属性选择及 typesOnly。具名 Bind 返回认证失败，非 RootDSE 查询返回 noSuchObject，不提供目录内容。
-- DNS 的 `server_version` 对应 `version.bind CH TXT`；`server_name` 对应 `id.server CH TXT`。TCP/UDP 使用同一响应构造器；保留 IN A 查询。未配置身份时默认返回 `9.18.30` 和 `dns.veydeck.local`。
-- SMB 的 `server_name`、`domain` 出现在 SMB2 Session Setup 的 NTLM challenge 中。支持 SMB 2.0.2/2.1 协商，不提供 SMB1 会话、文件访问、签名会话或真实身份认证。
-- RDP 行为配置为 `{}`。只响应 X.224 协商，支持 Standard RDP Security；不支持的 TLS/NLA 请求返回协商失败，不声明未实现的能力。
-- HTTP/1 响应采用常规 Title-Case 标头以支持区分大小写的探针。HTTP 在普通响应和配置的路径响应中均返回 `server_header`，缺省为 `nginx/1.24.0`；该字段覆盖自定义响应头中的 Server。
-- Memcached 的 VERSION 与 STATS 使用同一个 `server_version`，自定义 stats 不重复覆盖内置身份与统计字段。
-
-这是 alpha 阶段的直接契约调整。Redis `banner`、RDP `flags/credentials`、SMB `shares`、LDAP `credentials/entries` 已删除，提交这些字段会报错；不提供迁移或兼容转换。
+本文规定协议服务识别、认证交互和平台联调的验收要求及工具入口。协议能力与规则包契约见 [协议仿真套件设计规范](https://github.com/veydeck/veydeck-docs/blob/main/simulation/Veydeck协议仿真模块设计规范.md)。
 
 ## 验收矩阵
 
-默认和自定义配置各执行一遍；每遍都测试标准端口与加 20000 的映射端口。映射层只转发数据，不修改引擎启动描述中的固定容器端口。
+每种协议分别测试默认配置、自定义配置、标准容器端口和映射主机端口。端口映射不得改变启动描述中的容器端口。
 
-| 协议 | 协议客户端/报文检查 | Nmap 验收 | 可见范围 |
-| --- | --- | --- | --- |
-| HTTP | Python http.client GET `/`、`/probe`，检查 Server 一致 | 服务探测 | 匿名 |
-| Redis | 无主动数据；PING、INFO、AUTH，分包与连续命令 | 无认证时服务探测，需认证时官方 redis-info NSE 携带合成凭据 | 配置认证后需先 AUTH |
-| SMTP | Python smtplib，欢迎语、EHLO、AUTH | 服务探测 | 欢迎语匿名，认证另验 |
-| POP3 | Python poplib，欢迎语、CAPA、登录 | 服务探测 | 欢迎语匿名，认证另验 |
-| IMAP | Python imaplib，欢迎语、CAPABILITY、登录 | 服务探测 | 欢迎语匿名，认证另验 |
-| SSH | 版本行及版本交换 | 服务探测 | 匿名；不实现加密登录 |
-| FTP | Python ftplib，欢迎语、FEAT、登录 | 服务探测 | 欢迎语匿名，认证另验 |
-| RDP | 分包 X.224 请求，标准协商及 TLS/NLA 拒绝 | 服务探测 | 匿名；不要求 Windows 版本 |
-| Telnet | IAC、欢迎语、协商回复、登录提示和认证 | 服务探测 | 欢迎语匿名，认证另验 |
-| MySQL | 解码握手，native_password 登录和 VERSION 查询 | 服务探测 | 版本匿名可见 |
-| PostgreSQL | SSLRequest、启动认证、ParameterStatus、版本查询 | 服务探测 | 精确版本需认证 |
-| SMB | SMB2 协商、Session Setup、解析 NTLM 服务器名和域名 | 官方 smb-protocols NSE | 匿名；不要求 OS 版本 |
-| LDAP | BER 分包、多字节消息 ID、RootDSE 属性 | 官方 ldap-rootdse NSE | 匿名 |
-| DNS | TCP/UDP A、version.bind、id.server | TCP/UDP 服务探测 | 匿名 |
-| MongoDB | OP_MSG buildInfo，检查 responseTo 与版本 | 服务探测 | 匿名 |
-| Memcached | 分包和连续 VERSION/STATS 请求 | 服务探测 | 匿名 |
-| SNMP | v2c GET sysDescr.0 | UDP 服务探测 | 需匹配 community |
-| MQTT | 3.1.1/5 CONNECT、CONNACK、PINGRESP | 服务探测 | 不要求 broker 产品版本 |
-| VNC | RFB 版本、安全类型、客户端降到 3.3、认证失败挑战 | 服务探测 | 不要求产品或桌面版本 |
+| 协议 | 客户端检查 | 服务识别 |
+| --- | --- | --- |
+| HTTP | Server Header、页面、Basic/表单认证、会话退出、HTTPS | Nmap 服务探测 |
+| Redis | RESP、PING、INFO、AUTH、分包与连续命令、TLS | 匿名服务探测；开启认证时使用携带合成凭据的 `redis-info` NSE |
+| SMTP | 欢迎语、EHLO、AUTH、STARTTLS、隐式 TLS | Nmap 服务探测 |
+| POP3 | 欢迎语、CAPA、USER/PASS、STLS、隐式 TLS | Nmap 服务探测 |
+| IMAP | 欢迎语、CAPABILITY、LOGIN、STARTTLS、隐式 TLS | Nmap 服务探测 |
+| SSH | 版本行、加密密码/交互式认证、虚拟命令、转发拒绝 | Nmap 服务探测 |
+| FTP | 欢迎语、FEAT、USER/PASS、AUTH TLS、隐式 TLS | Nmap 服务探测 |
+| RDP | X.224 分包、Standard RDP Security 协商、TLS/NLA 拒绝 | Nmap 服务探测 |
+| Telnet | IAC 协商、欢迎语、登录提示、认证与虚拟命令 | Nmap 服务探测 |
+| MySQL | 握手、两种认证插件、TLS、版本及合成查询 | Nmap 服务探测 |
+| PostgreSQL | SSLRequest、密码/SCRAM-SHA-256 认证、版本及合成查询 | Nmap 服务探测 |
+| SMB | SMB 2.0.2/2.1、NTLMv2、签名、目录枚举、文件读取、写入与重放拒绝 | 官方 `smb-protocols` NSE |
+| LDAP | BER 分包、匿名 RootDSE、具名 Bind、合成目录查询、StartTLS | 官方 `ldap-rootdse` NSE |
+| DNS | TCP/UDP A 查询、`version.bind`、`id.server` | TCP/UDP 服务探测 |
+| MongoDB | OP_QUERY/OP_MSG、匿名发现、SCRAM-SHA-256、受保护查询、TLS | Nmap 服务探测 |
+| Memcached | VERSION/STATS、分包与连续请求 | Nmap 服务探测 |
+| SNMP | v1/v2c 查询、Community 校验 | UDP 服务探测 |
+| MQTT | CONNECT/CONNACK、匿名及具名认证、心跳、TLS | Nmap 服务探测 |
+| VNC | RFB 协商、挑战响应认证、重放拒绝、静态画面 | Nmap 服务探测 |
 
-Nmap 首先执行 `--version-light`，对未识别端口独立追加 `--version-all`；两阶段 XML 均保留。Nmap 的 SMB 通用探针只发送 SMB1 方言，因此 SMB2-only 服务通过官方 `smb-protocols` 验收。LDAP 使用官方 `ldap-rootdse` 验证真实属性。脚本不会把按端口查表得到的服务名算作识别成功。
+Nmap 基线版本为 7.94SVN。先执行 `--version-light`，对未识别端点追加 `--version-all`。仅接受主动探测或官方 NSE 的识别结果，按端口查表得到的服务名不计为通过。产品指纹与规则配置值分别核对。
 
-Nmap 的产品标签来自指纹推断，协议版本不等于产品版本；应同时核对客户端解码得到的配置值。SSH、RDP 和 VNC 不提供完整会话。
+## 认证与状态检查
 
-## 复测命令
+- 具名认证覆盖正确密码、错误密码、未知用户、重复认证及失败后的授权撤销。匿名访问策略不得接受已提交的错误凭据。
+- TLS 升级后清除原认证状态；握手失败关闭连接。MySQL、PostgreSQL 在主端口协商 TLS，其他支持隐式 TLS 的协议同时检查独立端点。
+- HTTP 检查表单会话、Basic 独立请求、退出、Cookie 属性及漏洞路径优先级。
+- SMB 检查 MIC、会话签名、消息重放与退出后的句柄失效；共享内容限定为固定合成只读数据。
+- VNC 检查随机挑战及响应，不将挑战响应作为明文密码展示。
+- 认证事件必须包含连接标识、尝试标识、机制和结果。已提交材料按原始字节或协议交换文本保存；不完整请求允许材料为空。
+- 凭据不得出现在事件概要、普通运行日志或平台操作日志中。
 
-需要 Docker 和可在 Ubuntu 24.04 运行的 Linux engine 二进制。先构建 engine，再构建固定 Nmap 包版本的验收镜像：
+## 构建与协议复测
+
+依赖：Docker、Python 3.11+、OpenSSL、OpenSSH 客户端。UDP 扫描需要原始套接字权限。
 
 ```bash
 cargo build -p protocol-simulation-engine
 docker build -f scripts/Dockerfile.probe -t veydeck-protocol-discovery:7.94 .
-docker run --rm --name veydeck-banner-acceptance \
+docker run --rm \
   -v "$PWD:/workspace" -w /workspace \
   veydeck-protocol-discovery:7.94
 ```
 
-测试在容器独立网络中绑定标准端口，不发布宿主机端口。测试配置和口令均为合成数据。可使用 `--skip-nmap` 只运行客户端检查，或 `--profile custom` 只运行自定义配置：
+仅检查自定义配置及客户端交互：
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
@@ -65,12 +60,56 @@ docker run --rm -v "$PWD:/workspace" -w /workspace \
   python3 scripts/probe-protocols.py --skip-nmap --profile custom
 ```
 
-输出位于 `target/discovery-acceptance/`：
+认证专项工具：
 
-- `environment.json`：engine SHA-256、Nmap 版本、官方 service-probes SHA-256。
-- `default/`、`custom/`：启动配置、引擎日志、客户端结果、Nmap 原始 XML/日志/命令及最终结果。
-- `events.jsonl`：合成测试的审计事件及请求 payloadHex，便于排查失败报文。
+| 脚本 | 范围 |
+| --- | --- |
+| `scripts/probe-authentication.py` | 邮件、FTP、LDAP、Redis、MQTT 的认证/TLS，以及 VNC 挑战响应与画面 |
+| `scripts/probe-database-authentication.py` | PostgreSQL、MySQL、MongoDB 客户端认证与查询 |
+| `scripts/probe-http-authentication.py` | HTTP/HTTPS、表单、Basic、会话及输入边界 |
+| `scripts/probe-smb-authentication.py` | NTLMv2、MIC、签名、重放与退出 |
+| `scripts/probe-smb-client.py` | SMB 原生客户端的登录、共享、目录与文件操作 |
 
-脚本对客户端断言失败、Nmap 命令失败、扫描缺失或识别失败返回非零状态。不提交生成结果；发布前以该次 engine 哈希对应的完整报告为准。
+数据库及 SMB 客户端依赖分别固定在 `scripts/requirements-db-probes.txt` 和 `scripts/requirements-smb-probes.txt`。安装到独立目录后通过 `PYTHONPATH` 指定：
 
-Rust 单元测试另覆盖非法配置、移除字段拒绝、BER/RESP 长度、分包/连续消息、截断/异常断连、空闲超时、SMB 偏移边界、LDAP 属性筛选、版本一致性和数据库认证失败。
+```bash
+python3 -m pip install --target target/db-auth-client -r scripts/requirements-db-probes.txt
+python3 -m pip install --target target/smb-auth-client -r scripts/requirements-smb-probes.txt
+PYTHONPATH=target/db-auth-client python3 -S scripts/probe-database-authentication.py
+```
+
+需绑定低端口的专项脚本在独立容器中运行；客户端依赖目录挂载至容器。宿主机 Nmap 验收需只读挂载其二进制和探针目录。
+
+```bash
+docker run --rm --network none \
+  --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD:/workspace" -w /workspace \
+  -v /usr/bin/nmap:/usr/bin/nmap:ro \
+  -v /usr/share/nmap:/usr/share/nmap:ro \
+  -e PYTHONPATH=/workspace/target/smb-auth-client \
+  veydeck-protocol-discovery:7.94 \
+  python3 scripts/probe-smb-client.py
+```
+
+OpenSSH 端到端测试：
+
+```bash
+cargo test -p protocol-simulation-engine openssh_client_authenticates_and_executes_virtual_command -- --ignored
+```
+
+## 平台联调
+
+| 脚本 | 范围 |
+| --- | --- |
+| `scripts/probe-platform-lifecycle.py` | 套件安装、规则导入、实例部署、认证审计、规则更新、操作日志、PCAP 与清理 |
+| `scripts/platform-protocol-probes.py` | 生命周期脚本调用的协议客户端检查模块 |
+| `scripts/probe-platform-discovery.py` | 根据部署状态文件扫描实际映射端口 |
+
+平台联调使用独立套件实例和测试签名。导入或更新规则包后核对规则库存、运行实例归属和端点；签名篡改必须导致导入失败，且不改变当前规则与运行实例。
+
+PCAP 流量从外部客户端访问测试机的映射端口，覆盖主端点及已公开的 TLS 端点。按 PCAP 头部链路类型解析报文。清理仅作用于状态文件登记的实例及套件资源。
+
+## 验收产物
+
+结果、原始扫描输出、结构化事件、日志和 PCAP 保存到 `target/`，不纳入版本控制。报告应记录引擎哈希、客户端版本、Nmap 版本及探针哈希。

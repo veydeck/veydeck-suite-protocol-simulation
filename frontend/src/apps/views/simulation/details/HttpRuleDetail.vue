@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import { VeyButton, VeyTable, VeyTag } from "@/components/ui";
+import CredsRuleDetail from "./CredsRuleDetail.vue";
 import { resolveHttpPreviewHtml } from "../http-preview";
 
 const props = defineProps<{
@@ -26,6 +27,12 @@ const handlePreview = () => {
 </script>
 
 <template>
+  <CredsRuleDetail
+    v-if="config?.credentials"
+    protocol="http"
+    :config="config"
+    data-ui="http-credentials-detail"
+  />
   <div class="section-card">
     <h4>{{ t("app.simulation.rules.exploitPaths.interceptRoutes") }}</h4>
     <div class="table-scroll-container">

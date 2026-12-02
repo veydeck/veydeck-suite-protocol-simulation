@@ -1284,6 +1284,7 @@ const buildRuleConfig = () => {
   const protocol = ruleForm.value.protocol;
   if (protocol === "http") {
     return {
+      credentials: buildCredentialsConfig(),
       server_header: ruleForm.value.serverHeader || undefined,
       html: ruleForm.value.html || undefined,
       exploit_paths: exploitPaths.value.map((ep) => ({
@@ -1380,6 +1381,7 @@ const buildRuleConfig = () => {
 
   if (protocol === "smb") {
     return {
+      credentials: buildCredentialsConfig(),
       server_name: dynamicFieldValues.value.server_name || "Veydeck",
       domain: dynamicFieldValues.value.domain || "LAB",
     };
@@ -1594,7 +1596,9 @@ const openDeployDialog = (row: SimRule) => {
   deployForm.value.port =
     row.defaultPort || capability?.endpoints[0]?.defaultHostPort || 8080;
   deployForm.value.endpointIds = capability?.endpoints.length
-    ? capability.endpoints.map((endpoint) => endpoint.id)
+    ? capability.endpoints
+        .filter((endpoint) => endpoint.required)
+        .map((endpoint) => endpoint.id)
     : row.protocol === "dns"
       ? ["dns-tcp", "dns-udp"]
       : ["main"];

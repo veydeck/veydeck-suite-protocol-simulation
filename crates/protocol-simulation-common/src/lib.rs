@@ -2,6 +2,9 @@
 //!
 //! API 服务和仿真引擎分别发布镜像，本 crate 用于沉淀两者共享的规则、事件和协议模型。
 
+mod authentication;
+pub use authentication::*;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -188,7 +191,10 @@ pub fn protocol_descriptor(protocol: ProtocolId) -> ProtocolDescriptor {
         ProtocolId::Vnc => 5900,
     };
     let fields = match protocol {
-        ProtocolId::Http => vec![field("server_header", "serverHeader", "text", false, false)],
+        ProtocolId::Http => vec![
+            field("server_header", "serverHeader", "text", false, false),
+            field("credentials", "credentials", "credentials", false, true),
+        ],
         ProtocolId::Redis => vec![
             field("server_version", "serverVersion", "text", false, false),
             field("require_auth", "requireAuth", "boolean", false, false),
@@ -206,15 +212,24 @@ pub fn protocol_descriptor(protocol: ProtocolId) -> ProtocolDescriptor {
         ],
         ProtocolId::Rdp => vec![],
         ProtocolId::Mysql | ProtocolId::Postgresql => vec![
+            field(
+                "authentication_method",
+                "authenticationMethod",
+                "text",
+                false,
+                false,
+            ),
             field("server_version", "serverVersion", "text", false, false),
             field("credentials", "credentials", "credentials", false, true),
             field("databases", "databases", "string_list", false, false),
         ],
         ProtocolId::Smb => vec![
+            field("credentials", "credentials", "credentials", false, true),
             field("server_name", "serverName", "text", false, false),
             field("domain", "domain", "text", false, false),
         ],
         ProtocolId::Ldap => vec![
+            field("credentials", "credentials", "credentials", false, true),
             field("base_dn", "baseDn", "text", true, false),
             field("vendor_name", "vendorName", "text", false, false),
             field("vendor_version", "vendorVersion", "text", false, false),
@@ -227,6 +242,9 @@ pub fn protocol_descriptor(protocol: ProtocolId) -> ProtocolDescriptor {
             field("server_name", "serverName", "text", false, false),
         ],
         ProtocolId::Mongodb => vec![
+            field("credentials", "credentials", "credentials", false, true),
+            field("auth_database", "authDatabase", "text", false, false),
+            field("require_auth", "requireAuth", "boolean", false, false),
             field("server_version", "serverVersion", "text", false, false),
             field("hostname", "hostname", "text", false, false),
             field("max_wire_version", "maxWireVersion", "number", false, false),
@@ -248,14 +266,12 @@ pub fn protocol_descriptor(protocol: ProtocolId) -> ProtocolDescriptor {
             field("system_location", "systemLocation", "text", false, false),
             field("oids", "oids", "key_value", false, false),
         ],
-        ProtocolId::Mqtt => vec![field(
-            "allow_anonymous",
-            "allowAnonymous",
-            "boolean",
-            false,
-            false,
-        )],
+        ProtocolId::Mqtt => vec![
+            field("allow_anonymous", "allowAnonymous", "boolean", false, false),
+            field("credentials", "credentials", "credentials", false, true),
+        ],
         ProtocolId::Vnc => vec![
+            field("password", "password", "text", false, true),
             field("protocol_version", "protocolVersion", "text", false, false),
             field(
                 "security_types",
@@ -275,7 +291,7 @@ pub fn protocol_descriptor(protocol: ProtocolId) -> ProtocolDescriptor {
             field("credentials", "credentials", "credentials", false, true),
         ],
     };
-    let endpoints = match protocol {
+    let mut endpoints = match protocol {
         ProtocolId::Dns => vec![
             EndpointSpec {
                 id: "dns-tcp".to_string(),
@@ -311,12 +327,41 @@ pub fn protocol_descriptor(protocol: ProtocolId) -> ProtocolDescriptor {
             required: true,
         }],
     };
+    if let Some(port) = match protocol {
+        ProtocolId::Http => Some(443),
+        ProtocolId::Smtp => Some(465),
+        ProtocolId::Pop3 => Some(995),
+        ProtocolId::Imap => Some(993),
+        ProtocolId::Ftp => Some(990),
+        ProtocolId::Ldap => Some(636),
+        ProtocolId::Mqtt => Some(8883),
+        ProtocolId::Redis => Some(6380),
+        ProtocolId::Mongodb => Some(27018),
+        _ => None,
+    } {
+        endpoints.push(EndpointSpec {
+            id: "tls".into(),
+            role: "tls".into(),
+            transport: TransportProtocol::Tcp,
+            container_port: port,
+            default_host_port: port,
+            required: false,
+        });
+    }
     let event_types = match protocol {
-        ProtocolId::Mongodb => vec!["mongodb_command".to_string()],
+        ProtocolId::Mongodb => vec!["mongodb_command".to_string(), "auth_attempt".to_string()],
         ProtocolId::Memcached => vec!["memcached_command".to_string()],
         ProtocolId::Snmp => vec!["snmp_query".to_string()],
-        ProtocolId::Mqtt => vec!["mqtt_connect".to_string(), "mqtt_control".to_string()],
-        ProtocolId::Vnc => vec!["vnc_handshake".to_string()],
+        ProtocolId::Mqtt => vec![
+            "mqtt_connect".to_string(),
+            "mqtt_control".to_string(),
+            "auth_attempt".to_string(),
+        ],
+        ProtocolId::Vnc => vec![
+            "vnc_handshake".to_string(),
+            "auth_attempt".to_string(),
+            "vnc_input".to_string(),
+        ],
         _ => vec![
             "connection".to_string(),
             "auth_attempt".to_string(),
@@ -380,6 +425,20 @@ pub struct BoundEndpoint {
     pub container_port: u16,
 }
 
+/// 实例专属 TLS 身份，不进入规则包；调试输出不包含私钥。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsIdentity {
+    pub certificate_pem: String,
+    pub private_key_pem: String,
+}
+
+impl std::fmt::Debug for TlsIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TlsIdentity { private_key_pem: [redacted] }")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineLaunchConfig {
@@ -392,6 +451,10 @@ pub struct EngineLaunchConfig {
     pub callback_token: String,
     pub endpoints: Vec<BoundEndpoint>,
     pub behavior: Value,
+    /// 实例专属 SSH 主机私钥，仅由部署端注入。
+    pub ssh_host_key: Option<String>,
+    /// 同一实例的 TLS 端点共用身份。
+    pub tls_identity: Option<TlsIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,9 +467,11 @@ pub struct HttpExploitPathConfig {
     pub response_headers: Option<BTreeMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SimHttpConfig {
+    /// Basic 与表单登录共用的合成凭据。
+    pub credentials: Option<Vec<Credential>>,
     pub server_header: Option<String>,
     pub headers: Option<BTreeMap<String, String>>,
     pub html: Option<String>,
@@ -538,6 +603,8 @@ pub struct SimTelnetConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SimDatabaseConfig {
+    /// PostgreSQL 的 password/SCRAM，或 MySQL 的认证插件。
+    pub authentication_method: Option<String>,
     pub server_version: Option<String>,
     pub credentials: Option<Vec<Credential>>,
     pub databases: Option<Vec<String>>,
@@ -547,6 +614,8 @@ pub struct SimDatabaseConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct SimSmbConfig {
+    /// 用于 NTLMv2 响应校验的合成账户。
+    pub credentials: Option<Vec<Credential>>,
     pub server_name: Option<String>,
     pub domain: Option<String>,
 }
@@ -554,6 +623,8 @@ pub struct SimSmbConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct SimLdapConfig {
+    /// Simple Bind 使用的合成账号，用户名为完整 Bind DN。
+    pub credentials: Option<Vec<Credential>>,
     pub base_dn: String,
     pub vendor_name: Option<String>,
     pub vendor_version: Option<String>,
@@ -572,6 +643,10 @@ pub struct SimDnsConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SimMongodbConfig {
+    /// 合成用户归属的认证数据库。
+    pub auth_database: Option<String>,
+    pub require_auth: Option<bool>,
+    pub credentials: Option<Vec<Credential>>,
     pub server_version: Option<String>,
     pub hostname: Option<String>,
     pub max_wire_version: Option<i32>,
@@ -598,11 +673,15 @@ pub struct SimSnmpConfig {
 #[serde(rename_all = "snake_case")]
 pub struct SimMqttConfig {
     pub allow_anonymous: Option<bool>,
+    /// 用于真实 CONNECT 认证的合成账号。
+    pub credentials: Option<Vec<Credential>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SimVncConfig {
+    /// 标准 VNC Auth 使用的 1 至 8 字节 ASCII 合成密码。
+    pub password: Option<String>,
     pub protocol_version: Option<String>,
     pub security_types: Option<Vec<String>>,
 }
@@ -672,6 +751,105 @@ pub fn validate_behavior(protocol: ProtocolId, value: Value) -> Result<Value, se
             }
         }
     }
+    if protocol == ProtocolId::Http {
+        let config: SimHttpConfig = serde_json::from_value(value.clone())?;
+        for credential in config.credentials.as_deref().unwrap_or_default() {
+            if credential.username.is_empty()
+                || credential.username.len() > 1024
+                || credential.username.contains(':')
+                || credential.username.chars().any(char::is_control)
+                || credential.password.len() > 4096
+                || credential.password.chars().any(char::is_control)
+            {
+                return Err(invalid(
+                    "HTTP credentials contain invalid characters or exceed size limits",
+                ));
+            }
+        }
+    }
+    if protocol == ProtocolId::Smb {
+        let config: SimSmbConfig = serde_json::from_value(value.clone())?;
+        let mut names = std::collections::HashSet::new();
+        for credential in config.credentials.as_deref().unwrap_or_default() {
+            if credential.username.is_empty()
+                || credential.username.len() > 1024
+                || credential.username.chars().any(char::is_control)
+                || credential.password.len() > 4096
+                || !names.insert(credential.username.to_ascii_lowercase())
+            {
+                return Err(invalid(
+                    "SMB credentials require unique case-insensitive usernames and bounded passwords",
+                ));
+            }
+        }
+    }
+    if protocol == ProtocolId::Mongodb {
+        let config: SimMongodbConfig = serde_json::from_value(value.clone())?;
+        if config.auth_database.as_deref().is_some_and(|name| {
+            name.is_empty() || name.len() > 63 || name.chars().any(char::is_control)
+        }) {
+            return Err(invalid("invalid MongoDB authentication database"));
+        }
+        let mut names = std::collections::HashSet::new();
+        for credential in config.credentials.as_deref().unwrap_or_default() {
+            if credential.username.is_empty()
+                || credential.username.len() > 1024
+                || credential.username.chars().any(char::is_control)
+                || credential.password.len() > 4096
+                || !names.insert(credential.username.as_str())
+            {
+                return Err(invalid(
+                    "MongoDB credentials must have unique valid usernames and bounded passwords",
+                ));
+            }
+        }
+    }
+    if matches!(protocol, ProtocolId::Mysql | ProtocolId::Postgresql) {
+        let config: SimDatabaseConfig = serde_json::from_value(value.clone())?;
+        let mut users = std::collections::HashSet::new();
+        for credential in config.credentials.as_deref().unwrap_or_default() {
+            if credential.username.is_empty()
+                || credential.username.len() > 1024
+                || credential.username.contains('\0')
+                || credential.password.len() > 4096
+                || credential.password.contains('\0')
+                || !users.insert(credential.username.as_str())
+            {
+                return Err(invalid(
+                    "database credentials must have unique valid usernames and bounded passwords",
+                ));
+            }
+        }
+        if let Some(method) = config.authentication_method.as_deref() {
+            let allowed = if protocol == ProtocolId::Postgresql {
+                matches!(method, "password" | "scram-sha-256")
+            } else {
+                matches!(method, "mysql_native_password" | "caching_sha2_password")
+            };
+            if !allowed {
+                return Err(invalid("unsupported database authentication method"));
+            }
+        }
+    }
+    if protocol == ProtocolId::Vnc {
+        let config: SimVncConfig = serde_json::from_value(value.clone())?;
+        if let Some(password) = config.password.as_deref()
+            && (password.is_empty() || password.len() > 8 || !password.is_ascii())
+        {
+            return Err(invalid("VNC password must contain 1 to 8 ASCII bytes"));
+        }
+        if config.security_types.as_ref().is_some_and(|types| {
+            types.iter().any(|name| {
+                matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "vnc_auth" | "vnc-auth"
+                )
+            })
+        }) && config.password.is_none()
+        {
+            return Err(invalid("VNC authentication requires a configured password"));
+        }
+    }
     if protocol == ProtocolId::Dns {
         for key in ["server_version", "server_name"] {
             if value
@@ -718,6 +896,29 @@ mod tests {
         DEFAULT_EVENT_CALLBACK_URL, ProtocolId, protocol_descriptor, protocol_descriptors,
         validate_behavior,
     };
+
+    #[test]
+    fn smb_credentials_reject_case_ambiguous_accounts_and_control_characters() {
+        for credentials in [
+            serde_json::json!([{"username":"Admin","password":"a"},{"username":"admin","password":"b"}]),
+            serde_json::json!([{"username":"bad\nname","password":"a"}]),
+        ] {
+            assert!(
+                validate_behavior(
+                    ProtocolId::Smb,
+                    serde_json::json!({"credentials":credentials})
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            validate_behavior(
+                ProtocolId::Smb,
+                serde_json::json!({"credentials":[{"username":"Admin","password":" pass "}]})
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn default_event_callback_uses_compose_service_dns_name() {
@@ -830,6 +1031,126 @@ mod tests {
                 json!({"server_info":{"redis_version":"1\r\nforged"}})
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn vnc_authentication_requires_a_valid_protocol_password() {
+        use serde_json::json;
+        for password in [json!(null), json!(""), json!("123456789"), json!("测试")] {
+            assert!(
+                validate_behavior(
+                    ProtocolId::Vnc,
+                    json!({
+                        "security_types": ["vnc_auth"], "password": password,
+                    })
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            validate_behavior(
+                ProtocolId::Vnc,
+                json!({
+                    "security_types": ["vnc_auth"], "password": "testpass",
+                })
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn tls_endpoints_are_optional_and_rdp_remains_plain() {
+        for protocol in [
+            ProtocolId::Http,
+            ProtocolId::Smtp,
+            ProtocolId::Pop3,
+            ProtocolId::Imap,
+            ProtocolId::Ftp,
+            ProtocolId::Ldap,
+            ProtocolId::Mqtt,
+            ProtocolId::Redis,
+            ProtocolId::Mongodb,
+        ] {
+            let descriptor = protocol_descriptor(protocol);
+            let tls = descriptor
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.id == "tls")
+                .unwrap();
+            assert!(!tls.required);
+            assert_eq!(tls.transport.as_str(), "tcp");
+            assert!(
+                descriptor
+                    .endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.id == "main" && endpoint.required)
+            );
+        }
+        assert!(
+            protocol_descriptor(ProtocolId::Rdp)
+                .endpoints
+                .iter()
+                .all(|endpoint| endpoint.id != "tls")
+        );
+    }
+
+    #[test]
+    fn database_authentication_configuration_rejects_invalid_methods_and_duplicate_users() {
+        use serde_json::json;
+        for (protocol, method) in [
+            (ProtocolId::Postgresql, "caching_sha2_password"),
+            (ProtocolId::Mysql, "scram-sha-256"),
+        ] {
+            assert!(validate_behavior(protocol, json!({"authentication_method":method})).is_err());
+        }
+        for protocol in [
+            ProtocolId::Mysql,
+            ProtocolId::Postgresql,
+            ProtocolId::Mongodb,
+        ] {
+            assert!(
+                validate_behavior(
+                    protocol,
+                    json!({"credentials":[
+                        {"username":"user","password":"first"},
+                        {"username":"user","password":"second"}
+                    ]})
+                )
+                .is_err()
+            );
+        }
+        assert!(validate_behavior(ProtocolId::Mongodb, json!({"auth_database":""})).is_err());
+    }
+
+    /// Basic 与表单共用同一套可表示的凭据配置。
+    #[test]
+    fn http_credentials_reject_ambiguous_usernames_and_control_characters() {
+        use serde_json::json;
+        for (username, password) in [
+            ("a:b", "secret"),
+            ("admin", "bad\n"),
+            ("", "secret"),
+            ("bad\r", "secret"),
+        ] {
+            assert!(
+                validate_behavior(
+                    ProtocolId::Http,
+                    json!({
+                        "credentials":[{"username":username, "password":password}]
+                    })
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            validate_behavior(
+                ProtocolId::Http,
+                json!({
+                    "credentials":[{"username":"admin", "password":"p@ss:+"}]
+                })
+            )
+            .is_ok()
         );
     }
 }

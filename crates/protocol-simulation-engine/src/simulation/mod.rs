@@ -15,11 +15,13 @@ mod mqtt;
 mod pop3;
 mod rdp;
 mod redis;
+mod scram;
 mod smb;
 mod smtp;
 mod snmp;
 mod ssh;
 mod telnet;
+pub(crate) mod transport;
 mod vnc;
 mod wire;
 

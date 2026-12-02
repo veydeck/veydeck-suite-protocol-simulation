@@ -2,7 +2,7 @@
 
 use super::config::SimImapConfig;
 use super::mail_common::{
-    MailMessage, credentials_match, custom_response, decode_auth_plain, imap_flags, read_line,
+    MailAuthentication, MailMessage, custom_response, decode_auth_plain, imap_flags, read_line,
     report_mail_command, report_mail_connection, rfc822_message, write_line, write_raw,
 };
 use std::net::SocketAddr;
@@ -52,8 +52,60 @@ fn parse_imap_line(line: &str) -> Option<(&str, String, String)> {
     Some((tag, command, args))
 }
 
+/// 解析 LOGIN 的两个字符串，保留引号内空格并拒绝多余参数和不完整转义。
+fn parse_login(value: &str) -> Option<(String, String)> {
+    let mut input = value.chars().peekable();
+    let mut fields = Vec::new();
+    while input.peek().is_some() {
+        while input.peek() == Some(&' ') {
+            input.next();
+        }
+        if input.peek().is_none() {
+            break;
+        }
+        let mut field = String::new();
+        if input.peek() == Some(&'"') {
+            input.next();
+            loop {
+                match input.next()? {
+                    '"' => break,
+                    '\\' => match input.next()? {
+                        value @ ('"' | '\\') => field.push(value),
+                        _ => return None,
+                    },
+                    value if !value.is_control() => field.push(value),
+                    _ => return None,
+                }
+            }
+            if input.peek().is_some_and(|value| *value != ' ') {
+                return None;
+            }
+        } else {
+            while let Some(&value) = input.peek() {
+                if value == ' ' {
+                    break;
+                }
+                if value.is_control() || "(){%*\"\\]".contains(value) {
+                    return None;
+                }
+                field.push(value);
+                input.next();
+            }
+        }
+        fields.push(field);
+        if fields.len() > 2 {
+            return None;
+        }
+    }
+    if fields.len() != 2 {
+        return None;
+    }
+    let password = fields.pop()?;
+    Some((fields.pop()?, password))
+}
+
 async fn require_imap_auth(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut crate::simulation::transport::OwnedWriteHalf,
     tag: &str,
     session: &ImapSession,
 ) -> anyhow::Result<bool> {
@@ -66,7 +118,7 @@ async fn require_imap_auth(
 }
 
 async fn write_fetch_response(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut crate::simulation::transport::OwnedWriteHalf,
     tag: &str,
     sequence: usize,
     message: &MailMessage,
@@ -91,11 +143,25 @@ async fn write_fetch_response(
 
 async fn handle_imap_connection(
     ctx: Arc<ImapContext>,
-    stream: tokio::net::TcpStream,
+    stream: crate::simulation::transport::TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let client_ip = peer.ip().to_string();
     let client_port = peer.port();
+    let authentication = MailAuthentication::new(
+        ctx.callback_url.clone(),
+        super::common::SimLogDraft {
+            rule_id: ctx.rule_id.clone(),
+            node_id: ctx.node_id.clone(),
+            client_ip: client_ip.clone(),
+            client_port,
+            server_port: ctx.port,
+            event_type: "auth_attempt".into(),
+            detail_summary: String::new(),
+            payload_hex: None,
+        },
+    );
+    let mut tls_available = stream.can_upgrade();
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let credentials = ctx.config.credentials.as_deref().unwrap_or(&[]);
@@ -135,12 +201,30 @@ async fn handle_imap_connection(
         };
         let mut event_type = "imap_command".to_string();
 
+        if command == "STARTTLS" {
+            if !tls_available {
+                write_line(&mut writer, format!("{} BAD TLS upgrade unavailable", tag)).await?;
+                continue;
+            }
+            write_line(&mut writer, format!("{} OK Begin TLS negotiation", tag)).await?;
+            (reader, writer) =
+                crate::simulation::transport::upgrade_buffered(reader, writer).await?;
+            tls_available = false;
+            session = ImapSession {
+                authed: !require_auth,
+                selected_mailbox: None,
+            };
+            continue;
+        }
+
         if let Some((response, custom_event)) = custom_response(
             ctx.config.custom_responses.as_deref(),
             &command,
             &line,
             "imap_command",
-        ) {
+        )
+        .filter(|_| !matches!(command.as_str(), "LOGIN" | "AUTHENTICATE"))
+        {
             event_type = custom_event;
             write_line(&mut writer, response.replace("{tag}", tag)).await?;
         } else {
@@ -148,7 +232,15 @@ async fn handle_imap_connection(
                 "CAPABILITY" => {
                     write_line(
                         &mut writer,
-                        format!("* CAPABILITY {}", imap_capabilities(&ctx.config)),
+                        format!(
+                            "* CAPABILITY {}{}",
+                            imap_capabilities(&ctx.config)
+                                .split_whitespace()
+                                .filter(|cap| !cap.eq_ignore_ascii_case("STARTTLS"))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            if tls_available { " STARTTLS" } else { "" }
+                        ),
                     )
                     .await?;
                     write_line(&mut writer, format!("{} OK CAPABILITY completed", tag)).await?;
@@ -156,10 +248,9 @@ async fn handle_imap_connection(
                 "NOOP" => write_line(&mut writer, format!("{} OK NOOP completed", tag)).await?,
                 "LOGIN" => {
                     event_type = "auth_attempt".to_string();
-                    let mut parts = args.split_whitespace();
-                    let username = parts.next().unwrap_or_default().trim_matches('"');
-                    let password = parts.next().unwrap_or_default().trim_matches('"');
-                    session.authed = credentials_match(credentials, username, password);
+                    session.authed =
+                        authentication.verify(credentials, "imap_login", parse_login(&args));
+                    session.selected_mailbox = None;
                     if session.authed {
                         write_line(&mut writer, format!("{} OK LOGIN completed", tag)).await?;
                     } else {
@@ -168,14 +259,24 @@ async fn handle_imap_connection(
                 }
                 "AUTHENTICATE" => {
                     event_type = "auth_attempt".to_string();
-                    if args.eq_ignore_ascii_case("PLAIN") {
+                    let supplied = if args.eq_ignore_ascii_case("PLAIN") {
                         write_line(&mut writer, "+").await?;
-                        if let Some(auth_line) = read_line(&mut reader).await?
-                            && let Some((username, password)) = decode_auth_plain(&auth_line)
-                        {
-                            session.authed = credentials_match(credentials, &username, &password);
-                        }
-                    }
+                        read_line(&mut reader)
+                            .await?
+                            .and_then(|line| decode_auth_plain(&line))
+                    } else {
+                        None
+                    };
+                    session.authed = authentication.verify(
+                        credentials,
+                        if args.eq_ignore_ascii_case("PLAIN") {
+                            "imap_plain"
+                        } else {
+                            "imap_unsupported"
+                        },
+                        supplied,
+                    );
+                    session.selected_mailbox = None;
                     if session.authed {
                         write_line(&mut writer, format!("{} OK AUTHENTICATE completed", tag))
                             .await?;
@@ -300,6 +401,9 @@ async fn handle_imap_connection(
             }
         }
 
+        if event_type == "auth_attempt" {
+            continue;
+        }
         report_mail_command(
             &ctx.callback_url,
             &ctx.rule_id,
@@ -325,7 +429,7 @@ pub async fn start_imap_simulation(
     callback_url: String,
     node_id: String,
     config: SimImapConfig,
-    listener: tokio::net::TcpListener,
+    listener: crate::simulation::transport::TcpListener,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let ctx = Arc::new(ImapContext {
@@ -358,4 +462,34 @@ pub async fn start_imap_simulation(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_login;
+
+    #[test]
+    fn login_preserves_quoted_password_and_rejects_ambiguous_arguments() {
+        assert_eq!(
+            parse_login(r#"user "space \" quote\\""#),
+            Some(("user".into(), "space \" quote\\".into()))
+        );
+        assert_eq!(
+            parse_login("user pass"),
+            Some(("user".into(), "pass".into()))
+        );
+        assert_eq!(
+            parse_login(r#"user """#),
+            Some(("user".into(), String::new()))
+        );
+        for value in [
+            "user",
+            "user pass extra",
+            "user \"unterminated",
+            "user {4}",
+            r#"user "a"b"#,
+        ] {
+            assert!(parse_login(value).is_none(), "{value}");
+        }
+    }
 }

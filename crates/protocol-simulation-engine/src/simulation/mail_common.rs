@@ -1,11 +1,14 @@
 //! 邮件协议仿真运行器通用结构与行协议工具。
 
-use super::common::{SimLogDraft, report_sim_log_async};
+use super::common::{SimLogDraft, encode_hex, report_authentication, report_sim_log_async};
 pub use super::config::{MailCredential, MailCustomResponse, MailMessage};
+use crate::simulation::transport::{OwnedReadHalf, OwnedWriteHalf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use protocol_simulation_common::{
+    AuthenticationAudit, AuthenticationMaterial, AuthenticationOutcome,
+};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 /// 按 CRLF 行协议读取一行输入。
 pub(super) async fn read_line(
@@ -48,9 +51,12 @@ pub(super) fn credentials_match(
 pub(super) fn decode_auth_plain(value: &str) -> Option<(String, String)> {
     let decoded = STANDARD.decode(value.trim()).ok()?;
     let mut parts = decoded.split(|byte| *byte == 0);
-    let _authzid = parts.next();
+    let authzid = parts.next()?;
     let username = String::from_utf8(parts.next()?.to_vec()).ok()?;
     let password = String::from_utf8(parts.next()?.to_vec()).ok()?;
+    if parts.next().is_some() || (!authzid.is_empty() && authzid != username.as_bytes()) {
+        return None;
+    }
     Some((username, password))
 }
 
@@ -169,4 +175,78 @@ pub(super) fn report_mail_command(
             payload_hex: Some(super::common::encode_hex(command_line.as_bytes())),
         },
     );
+}
+
+/// 将同一物理连接的认证尝试关联起来，密码仅保存在专用材料字段。
+pub(super) struct MailAuthentication {
+    callback_url: String,
+    draft: SimLogDraft,
+    session_id: String,
+}
+
+impl MailAuthentication {
+    /// 记录连接上下文；TLS 升级仍使用相同连接标识。
+    pub(super) fn new(callback_url: String, draft: SimLogDraft) -> Self {
+        Self {
+            callback_url,
+            draft,
+            session_id: uuid::Uuid::now_v7().to_string(),
+        }
+    }
+
+    /// 对完整凭据独立判定，不继承上一次认证结果。
+    pub(super) fn verify(
+        &self,
+        credentials: &[MailCredential],
+        mechanism: &str,
+        supplied: Option<(String, String)>,
+    ) -> bool {
+        let accepted = supplied
+            .as_ref()
+            .is_some_and(|(username, password)| credentials_match(credentials, username, password));
+        let mut draft = self.draft.clone();
+        draft.detail_summary = format!(
+            "{} authentication {}",
+            mechanism,
+            if accepted { "accepted" } else { "rejected" }
+        );
+        report_authentication(
+            self.callback_url.clone(),
+            draft,
+            AuthenticationAudit {
+                session_id: self.session_id.clone(),
+                attempt_id: uuid::Uuid::now_v7().to_string(),
+                mechanism: mechanism.to_string(),
+                identity: supplied.as_ref().map(|(username, _)| username.clone()),
+                outcome: if accepted {
+                    AuthenticationOutcome::Accepted
+                } else {
+                    AuthenticationOutcome::Rejected
+                },
+                material: supplied.map(|(_, password)| AuthenticationMaterial::Password {
+                    password_hex: encode_hex(password.as_bytes()),
+                }),
+            },
+        );
+        accepted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_rejects_extra_fields_and_foreign_authorization_identity() {
+        for value in [b"\0user\0pass\0extra".as_slice(), b"admin\0user\0pass"] {
+            assert!(decode_auth_plain(&STANDARD.encode(value)).is_none());
+        }
+        for value in [b"\0user\0pass".as_slice(), b"user\0user\0pass"] {
+            assert_eq!(
+                decode_auth_plain(&STANDARD.encode(value)),
+                Some(("user".into(), "pass".into()))
+            );
+        }
+        assert!(decode_auth_plain("not base64!").is_none());
+    }
 }

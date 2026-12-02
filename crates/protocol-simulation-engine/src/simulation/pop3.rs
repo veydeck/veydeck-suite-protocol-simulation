@@ -2,7 +2,7 @@
 
 use super::config::SimPop3Config;
 use super::mail_common::{
-    MailMessage, credentials_match, custom_response, decode_auth_plain, read_line,
+    MailAuthentication, MailMessage, custom_response, decode_auth_plain, read_line,
     report_mail_command, report_mail_connection, rfc822_message, write_line, write_raw,
 };
 use std::net::SocketAddr;
@@ -63,7 +63,7 @@ fn parse_index(args: &str) -> Option<usize> {
 }
 
 async fn ensure_auth(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut crate::simulation::transport::OwnedWriteHalf,
     session: &Pop3Session,
 ) -> anyhow::Result<bool> {
     if session.authed {
@@ -76,11 +76,25 @@ async fn ensure_auth(
 
 async fn handle_pop3_connection(
     ctx: Arc<Pop3Context>,
-    stream: tokio::net::TcpStream,
+    stream: crate::simulation::transport::TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let client_ip = peer.ip().to_string();
     let client_port = peer.port();
+    let authentication = MailAuthentication::new(
+        ctx.callback_url.clone(),
+        super::common::SimLogDraft {
+            rule_id: ctx.rule_id.clone(),
+            node_id: ctx.node_id.clone(),
+            client_ip: client_ip.clone(),
+            client_port,
+            server_port: ctx.port,
+            event_type: "auth_attempt".into(),
+            detail_summary: String::new(),
+            payload_hex: None,
+        },
+    );
+    let mut tls_available = stream.can_upgrade();
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let messages = ctx.config.messages.as_deref().unwrap_or(&[]);
@@ -113,16 +127,31 @@ async fn handle_pop3_connection(
         }
         let (command, args) = line
             .split_once(' ')
-            .map(|(command, args)| (command.to_ascii_uppercase(), args.trim().to_string()))
+            .map(|(command, args)| (command.to_ascii_uppercase(), args.to_string()))
             .unwrap_or((line.to_ascii_uppercase(), String::new()));
         let mut event_type = "pop3_command".to_string();
+
+        if command == "STLS" {
+            if !tls_available {
+                write_line(&mut writer, "-ERR TLS upgrade unavailable").await?;
+                continue;
+            }
+            write_line(&mut writer, "+OK Begin TLS negotiation").await?;
+            (reader, writer) =
+                crate::simulation::transport::upgrade_buffered(reader, writer).await?;
+            tls_available = false;
+            session = Pop3Session::new(require_auth, messages.len());
+            continue;
+        }
 
         if let Some((response, custom_event)) = custom_response(
             ctx.config.custom_responses.as_deref(),
             &command,
             &line,
             "pop3_command",
-        ) {
+        )
+        .filter(|_| !matches!(command.as_str(), "USER" | "PASS" | "AUTH"))
+        {
             event_type = custom_event;
             write_line(&mut writer, response).await?;
         } else {
@@ -132,20 +161,29 @@ async fn handle_pop3_connection(
                     let caps = ctx.config.capabilities.clone().unwrap_or_else(|| {
                         vec!["USER".to_string(), "UIDL".to_string(), "TOP".to_string()]
                     });
-                    for cap in caps {
+                    for cap in caps
+                        .into_iter()
+                        .filter(|cap| !cap.eq_ignore_ascii_case("STLS"))
+                    {
                         write_line(&mut writer, cap).await?;
+                    }
+                    if tls_available {
+                        write_line(&mut writer, "STLS").await?;
                     }
                     write_line(&mut writer, ".").await?;
                 }
                 "USER" => {
                     session.username = Some(args.clone());
-                    event_type = "auth_attempt".to_string();
+                    session.authed = false;
                     write_line(&mut writer, "+OK User accepted").await?;
                 }
                 "PASS" => {
                     event_type = "auth_attempt".to_string();
-                    let username = session.username.as_deref().unwrap_or_default();
-                    session.authed = credentials_match(credentials, username, &args);
+                    let supplied = session
+                        .username
+                        .take()
+                        .map(|username| (username, args.clone()));
+                    session.authed = authentication.verify(credentials, "pop3_password", supplied);
                     if session.authed {
                         write_line(&mut writer, "+OK Mailbox locked and ready").await?;
                     } else {
@@ -157,19 +195,22 @@ async fn handle_pop3_connection(
                     let mut parts = args.split_whitespace();
                     let mechanism = parts.next().unwrap_or_default().to_ascii_uppercase();
                     let initial = parts.next().unwrap_or_default();
-                    if mechanism == "PLAIN" {
-                        if initial.is_empty() {
+                    let supplied = if mechanism == "PLAIN" {
+                        let value = if initial.is_empty() {
                             write_line(&mut writer, "+").await?;
-                            if let Some(auth_line) = read_line(&mut reader).await?
-                                && let Some((username, password)) = decode_auth_plain(&auth_line)
-                            {
-                                session.authed =
-                                    credentials_match(credentials, &username, &password);
-                            }
-                        } else if let Some((username, password)) = decode_auth_plain(initial) {
-                            session.authed = credentials_match(credentials, &username, &password);
-                        }
-                    }
+                            read_line(&mut reader).await?.unwrap_or_default()
+                        } else {
+                            initial.to_string()
+                        };
+                        decode_auth_plain(&value)
+                    } else {
+                        None
+                    };
+                    session.authed = authentication.verify(
+                        credentials,
+                        &format!("pop3_{}", mechanism.to_ascii_lowercase()),
+                        supplied,
+                    );
                     if session.authed {
                         write_line(&mut writer, "+OK Authentication successful").await?;
                     } else {
@@ -305,6 +346,9 @@ async fn handle_pop3_connection(
             }
         }
 
+        if event_type == "auth_attempt" {
+            continue;
+        }
         report_mail_command(
             &ctx.callback_url,
             &ctx.rule_id,
@@ -330,7 +374,7 @@ pub async fn start_pop3_simulation(
     callback_url: String,
     node_id: String,
     config: SimPop3Config,
-    listener: tokio::net::TcpListener,
+    listener: crate::simulation::transport::TcpListener,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let ctx = Arc::new(Pop3Context {

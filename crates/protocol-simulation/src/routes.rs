@@ -391,6 +391,48 @@ async fn deploy_instance(
         created_at: now.clone(),
         updated_at: now,
     };
+    let ssh_host_key = if protocol == ProtocolId::Ssh {
+        Some(
+            ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)
+                .map_err(|error| {
+                    ApiError::from(anyhow::anyhow!("failed to generate SSH host key: {error}"))
+                })?
+                .to_openssh(ssh_key::LineEnding::LF)
+                .map_err(|error| {
+                    ApiError::from(anyhow::anyhow!("failed to encode SSH host key: {error}"))
+                })?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let tls_identity = if requested.contains_key("tls")
+        || matches!(
+            protocol,
+            ProtocolId::Smtp
+                | ProtocolId::Pop3
+                | ProtocolId::Imap
+                | ProtocolId::Ftp
+                | ProtocolId::Ldap
+                | ProtocolId::Postgresql
+                | ProtocolId::Mysql
+        ) {
+        let generated = rcgen::generate_simple_self_signed(vec![
+            "localhost".into(),
+            "127.0.0.1".into(),
+            "veydeck.local".into(),
+            instance_id.clone(),
+        ])
+        .map_err(|error| {
+            ApiError::from(anyhow::anyhow!("failed to generate TLS identity: {error}"))
+        })?;
+        Some(protocol_simulation_common::TlsIdentity {
+            certificate_pem: generated.cert.pem(),
+            private_key_pem: generated.signing_key.serialize_pem(),
+        })
+    } else {
+        None
+    };
     if !db::insert_instance_if_port_available(&state.db, &instance).await? {
         return Err(ApiError::conflict(
             "one or more endpoint bindings are already used by an active simulation instance",
@@ -424,6 +466,8 @@ async fn deploy_instance(
             })
             .collect(),
         behavior,
+        ssh_host_key,
+        tls_identity,
     };
     let primary_host_port = instance
         .endpoints

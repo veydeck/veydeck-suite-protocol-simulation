@@ -1,9 +1,10 @@
 use super::common::{SimLogDraft, encode_hex, report_sim_log_for_endpoint_async};
 use super::config::SimDnsConfig;
+use crate::simulation::transport::{TcpListener, TcpStream};
 use anyhow::Context;
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
 const MAX_DNS_MESSAGE_SIZE: usize = 4096;

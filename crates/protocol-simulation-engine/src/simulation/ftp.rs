@@ -3,12 +3,12 @@
 //! 实现标准 FTP 命令行交互：USER/PASS 认证流程、常见 FTP 命令响应、
 //! 弱口令检测与审计日志上报。
 
-use super::common::{SimLogDraft, report_sim_log_async};
+use super::common::{PasswordAuthenticationReporter, SimLogDraft, report_sim_log_async};
 use super::config::SimFtpConfig;
+use crate::simulation::transport::{OwnedReadHalf, OwnedWriteHalf};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
@@ -106,11 +106,25 @@ fn report_ftp_log(
 /// 处理单个 FTP 仿真 TCP 连接。
 async fn handle_ftp_connection(
     ctx: Arc<FtpSimulationContext>,
-    stream: tokio::net::TcpStream,
+    stream: crate::simulation::transport::TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let client_ip = peer.ip().to_string();
     let client_port = peer.port();
+    let authentication = PasswordAuthenticationReporter::new(
+        ctx.callback_url.clone(),
+        SimLogDraft {
+            rule_id: ctx.rule_id.clone(),
+            node_id: ctx.node_id.clone(),
+            client_ip: client_ip.clone(),
+            client_port,
+            server_port: ctx.port,
+            event_type: String::new(),
+            detail_summary: String::new(),
+            payload_hex: None,
+        },
+    );
+    let mut tls_available = stream.can_upgrade();
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut session = FtpSession::new();
@@ -143,30 +157,50 @@ async fn handle_ftp_connection(
         }
 
         // 解析 FTP 命令和参数
-        let (command, args) = line
-            .split_once(' ')
-            .map(|(c, a)| (c.trim(), a.trim()))
-            .unwrap_or((line.as_str(), ""));
+        let (command, args) = line.split_once(' ').unwrap_or((line.as_str(), ""));
         let upper = command.to_ascii_uppercase();
         let mut event_type = "ftp_command";
 
+        if upper == "AUTH" && args.eq_ignore_ascii_case("TLS") {
+            if !tls_available {
+                write_line(&mut writer, "454 TLS upgrade unavailable").await?;
+                continue;
+            }
+            write_line(&mut writer, "234 Begin TLS negotiation").await?;
+            (reader, writer) =
+                crate::simulation::transport::upgrade_buffered(reader, writer).await?;
+            tls_available = false;
+            session = FtpSession::new();
+            continue;
+        }
+
         match upper.as_str() {
             "USER" => {
-                event_type = "auth_attempt";
+                session.username = None;
                 session.pending_user = Some(args.to_string());
                 session.authed = false;
                 write_line(&mut writer, format!("331 Password required for {}", args)).await?;
             }
             "PASS" => {
                 event_type = "auth_attempt";
-                let username = session.pending_user.take().unwrap_or_default();
-                if credentials_match(&ctx.config, &username, args) {
-                    session.authed = true;
-                    session.username = Some(username.clone());
-                    write_line(&mut writer, format!("230 User {} logged in", username)).await?;
+                let username = session.pending_user.take();
+                session.authed = username
+                    .as_ref()
+                    .is_some_and(|username| credentials_match(&ctx.config, username, args));
+                session.username = if session.authed {
+                    username.clone()
                 } else {
-                    // 认证失败，记录为利用尝试
-                    event_type = "exploit_attempt";
+                    None
+                };
+                authentication.record(
+                    "ftp_password",
+                    username.as_deref(),
+                    Some(args.as_bytes()),
+                    session.authed,
+                );
+                if session.authed {
+                    write_line(&mut writer, "230 User logged in").await?;
+                } else {
                     write_line(&mut writer, "530 Login incorrect.").await?;
                 }
             }
@@ -177,6 +211,9 @@ async fn handle_ftp_connection(
             "FEAT" => {
                 write_line(&mut writer, "211-Features:").await?;
                 write_line(&mut writer, " UTF8").await?;
+                if tls_available {
+                    write_line(&mut writer, " AUTH TLS").await?;
+                }
                 write_line(&mut writer, " PASV").await?;
                 write_line(&mut writer, " SIZE").await?;
                 write_line(&mut writer, " MDTM").await?;
@@ -262,6 +299,9 @@ async fn handle_ftp_connection(
         }
 
         // 上报命令审计日志
+        if event_type == "auth_attempt" {
+            continue;
+        }
         report_ftp_log(
             &ctx.callback_url,
             &ctx.rule_id,
@@ -287,7 +327,7 @@ pub async fn start_ftp_simulation(
     callback_url: String,
     node_id: String,
     config: SimFtpConfig,
-    listener: tokio::net::TcpListener,
+    listener: crate::simulation::transport::TcpListener,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let ctx = Arc::new(FtpSimulationContext {

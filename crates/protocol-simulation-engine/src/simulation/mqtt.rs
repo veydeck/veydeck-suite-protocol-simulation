@@ -1,10 +1,13 @@
-use super::common::{SimLogDraft, encode_hex, report_sim_log_async};
+use super::common::{SimLogDraft, encode_hex, report_authentication, report_sim_log_async};
 use super::config::SimMqttConfig;
+use crate::simulation::transport::{TcpListener, TcpStream};
 use anyhow::Context as _;
+use protocol_simulation_common::{
+    AuthenticationAudit, AuthenticationMaterial, AuthenticationOutcome, AuthenticationPolicy,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const MAX_PACKET_SIZE: usize = 64 * 1024;
@@ -48,7 +51,14 @@ async fn read_packet(stream: &mut TcpStream) -> anyhow::Result<Option<(u8, Vec<u
     Ok(Some((first, payload)))
 }
 
-fn parse_connect(payload: &[u8]) -> anyhow::Result<(u8, bool)> {
+/// 保留 CONNECT 的身份与二进制密码。
+struct Connect<'a> {
+    level: u8,
+    username: Option<&'a str>,
+    password: Option<&'a [u8]>,
+}
+
+fn parse_connect(payload: &[u8]) -> anyhow::Result<Connect<'_>> {
     fn field<'a>(payload: &'a [u8], offset: &mut usize) -> anyhow::Result<&'a [u8]> {
         let bytes = payload
             .get(*offset..*offset + 2)
@@ -111,14 +121,31 @@ fn parse_connect(payload: &[u8]) -> anyhow::Result<(u8, bool)> {
         std::str::from_utf8(field(payload, &mut offset)?)?;
         field(payload, &mut offset)?;
     }
-    if flags & 0x80 != 0 {
-        std::str::from_utf8(field(payload, &mut offset)?)?;
-    }
-    if flags & 0x40 != 0 {
-        field(payload, &mut offset)?;
-    }
+    let username = if flags & 0x80 != 0 {
+        Some(std::str::from_utf8(field(payload, &mut offset)?)?)
+    } else {
+        None
+    };
+    let password = if flags & 0x40 != 0 {
+        Some(field(payload, &mut offset)?)
+    } else {
+        None
+    };
+    // 在元数据上限内完整保存材料，不进行静默截断。
+    anyhow::ensure!(
+        username.is_none_or(|v| v.len() <= 1024),
+        "MQTT identity too large"
+    );
+    anyhow::ensure!(
+        password.is_none_or(|v| v.len() <= 4096),
+        "MQTT password too large"
+    );
     anyhow::ensure!(offset == payload.len(), "trailing MQTT CONNECT payload");
-    Ok((level, flags & 0xc0 != 0))
+    Ok(Connect {
+        level,
+        username,
+        password,
+    })
 }
 
 fn connack(level: u8, accepted: bool) -> Vec<u8> {
@@ -141,16 +168,63 @@ fn connack(level: u8, accepted: bool) -> Vec<u8> {
 }
 
 async fn handle(ctx: Arc<Context>, mut stream: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
+    let session_id = uuid::Uuid::now_v7().to_string();
     let mut connected = false;
     while let Some((header, payload)) = read_packet(&mut stream).await? {
         let packet_type = header >> 4;
         match packet_type {
             1 => {
                 anyhow::ensure!(!connected, "duplicate MQTT CONNECT");
-                let (level, _) = parse_connect(&payload)?;
-                // No credential database is simulated: supplying arbitrary credentials
-                // must not bypass allow_anonymous=false.
-                let accepted = matches!(level, 4 | 5) && ctx.config.allow_anonymous.unwrap_or(true);
+                let connect = parse_connect(&payload)?;
+                let level = connect.level;
+                let policy = if ctx.config.allow_anonymous.unwrap_or(true) {
+                    AuthenticationPolicy::Anonymous
+                } else {
+                    AuthenticationPolicy::MatchCredentials
+                };
+                let accepted = matches!(level, 4 | 5)
+                    && policy.accepts(
+                        ctx.config.credentials.as_deref().unwrap_or_default(),
+                        connect.username,
+                        connect.password,
+                    );
+                report_authentication(
+                    ctx.callback_url.clone(),
+                    SimLogDraft {
+                        rule_id: ctx.rule_id.clone(),
+                        node_id: ctx.node_id.clone(),
+                        client_ip: peer.ip().to_string(),
+                        client_port: peer.port(),
+                        server_port: ctx.port,
+                        event_type: "auth_attempt".into(),
+                        detail_summary: format!(
+                            "MQTT authentication {}",
+                            if accepted { "accepted" } else { "rejected" }
+                        ),
+                        payload_hex: None,
+                    },
+                    AuthenticationAudit {
+                        session_id: session_id.clone(),
+                        attempt_id: uuid::Uuid::now_v7().to_string(),
+                        mechanism: if connect.username.is_some() {
+                            "mqtt_password"
+                        } else {
+                            "anonymous"
+                        }
+                        .into(),
+                        identity: connect.username.map(str::to_owned),
+                        outcome: if accepted {
+                            AuthenticationOutcome::Accepted
+                        } else {
+                            AuthenticationOutcome::Rejected
+                        },
+                        material: connect.password.map(|password| {
+                            AuthenticationMaterial::Password {
+                                password_hex: encode_hex(password),
+                            }
+                        }),
+                    },
+                );
                 connected = accepted;
                 stream.write_all(&connack(level, accepted)).await?;
                 report_sim_log_async(
@@ -253,7 +327,7 @@ mod tests {
     #[test]
     fn parses_mqtt_311_connect_probe() {
         let payload = b"\0\x04MQTT\x04\x02\0\x1e\0\x04nmap";
-        assert_eq!(parse_connect(payload).unwrap(), (4, false));
+        assert_eq!(parse_connect(payload).unwrap().level, 4);
         assert_eq!(connack(4, true), [0x20, 0x02, 0x00, 0x00]);
     }
 
@@ -274,9 +348,67 @@ mod tests {
         invalid.push(0);
         assert!(parse_connect(&invalid).is_err());
         assert_eq!(
-            parse_connect(b"\0\x04MQTT\x05\x02\0\x1e\0\0\x04nmap").unwrap(),
-            (5, false)
+            parse_connect(b"\0\x04MQTT\x05\x02\0\x1e\0\0\x04nmap")
+                .unwrap()
+                .level,
+            5
         );
         assert_eq!(connack(3, false), [0x20, 0x02, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn connect_preserves_binary_password() {
+        let payload = b"\0\x04MQTT\x04\xc2\0\x1e\0\x04test\0\x04user\0\x02\xff\0";
+        let connect = parse_connect(payload).unwrap();
+        assert_eq!(connect.username, Some("user"));
+        assert_eq!(connect.password, Some(&b"\xff\0"[..]));
+        assert!(parse_connect(&payload[..payload.len() - 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_authentication_rejects_wrong_password_and_accepts_configured_password() {
+        use protocol_simulation_common::Credential;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, peer) = listener.accept().await.unwrap();
+                let ctx = Arc::new(Context {
+                    rule_id: "test".into(),
+                    callback_url: "http://127.0.0.1:1".into(),
+                    node_id: "local".into(),
+                    port: address.port(),
+                    config: SimMqttConfig {
+                        allow_anonymous: Some(false),
+                        credentials: Some(vec![Credential {
+                            username: "user".into(),
+                            password: "pass".into(),
+                        }]),
+                    },
+                });
+                handle(ctx, stream, peer).await.unwrap();
+            }
+        });
+        for (password, expected) in [(b"nope", 5), (b"pass", 0)] {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let mut payload = b"\0\x04MQTT\x04\xc2\0\x1e\0\x04test\0\x04user\0\x04".to_vec();
+            payload.extend_from_slice(password);
+            client
+                .write_all(&[0x10, payload.len() as u8])
+                .await
+                .unwrap();
+            client.write_all(&payload).await.unwrap();
+            let mut reply = [0; 4];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [0x20, 2, 0, expected]);
+            if expected == 0 {
+                client.write_all(&[0xc0, 0]).await.unwrap();
+                let mut reply = [0; 2];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, [0xd0, 0]);
+                client.write_all(&[0xe0, 0]).await.unwrap();
+            }
+        }
+        server.await.unwrap();
     }
 }

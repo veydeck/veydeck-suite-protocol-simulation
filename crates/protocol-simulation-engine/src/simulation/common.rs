@@ -31,10 +31,11 @@ pub struct SimLogDraft {
     pub payload_hex: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct QueuedLog {
     draft: SimLogDraft,
     endpoint_id: Option<String>,
+    authentication: Option<protocol_simulation_common::AuthenticationAudit>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,7 +64,7 @@ pub(crate) fn initialize_reporter(
 
 /// 异步向控制端上报审计日志的辅助方法。
 pub(super) fn report_sim_log_async(callback_url: String, draft: SimLogDraft) {
-    queue_sim_log(callback_url, draft, None);
+    queue_sim_log(callback_url, draft, None, None);
 }
 
 pub(super) fn report_sim_log_for_endpoint_async(
@@ -71,12 +72,87 @@ pub(super) fn report_sim_log_for_endpoint_async(
     draft: SimLogDraft,
     endpoint_id: String,
 ) {
-    queue_sim_log(callback_url, draft, Some(endpoint_id));
+    queue_sim_log(callback_url, draft, Some(endpoint_id), None);
 }
 
-fn queue_sim_log(callback_url: String, draft: SimLogDraft, endpoint_id: Option<String>) {
+/// 上报完整认证材料，避免通过截断报文或摘要保存密码。
+pub(super) fn report_authentication(
+    callback_url: String,
+    draft: SimLogDraft,
+    authentication: protocol_simulation_common::AuthenticationAudit,
+) {
+    queue_sim_log(callback_url, draft, None, Some(authentication));
+}
+
+/// 对连接内的明文口令尝试进行结构化审计，普通日志不保存口令。
+pub(super) struct PasswordAuthenticationReporter {
+    callback_url: String,
+    draft: SimLogDraft,
+    session_id: String,
+}
+
+impl PasswordAuthenticationReporter {
+    /// 创建连接级审计上下文。
+    pub(super) fn new(callback_url: String, mut draft: SimLogDraft) -> Self {
+        draft.event_type = "auth_attempt".into();
+        draft.payload_hex = None;
+        Self {
+            callback_url,
+            draft,
+            session_id: uuid::Uuid::now_v7().to_string(),
+        }
+    }
+
+    /// 保存协议实际提交的身份与口令，并记录本次判定结果。
+    pub(super) fn record(
+        &self,
+        mechanism: &str,
+        identity: Option<&str>,
+        password: Option<&[u8]>,
+        accepted: bool,
+    ) {
+        use protocol_simulation_common::{
+            AuthenticationAudit, AuthenticationMaterial, AuthenticationOutcome,
+        };
+        let mut draft = self.draft.clone();
+        draft.detail_summary = format!(
+            "{} authentication {}",
+            mechanism,
+            if accepted { "accepted" } else { "rejected" }
+        );
+        report_authentication(
+            self.callback_url.clone(),
+            draft,
+            AuthenticationAudit {
+                session_id: self.session_id.clone(),
+                attempt_id: uuid::Uuid::now_v7().to_string(),
+                mechanism: mechanism.to_string(),
+                identity: identity.map(str::to_string),
+                outcome: if accepted {
+                    AuthenticationOutcome::Accepted
+                } else {
+                    AuthenticationOutcome::Rejected
+                },
+                material: password.map(|value| AuthenticationMaterial::Password {
+                    password_hex: encode_hex(value),
+                }),
+            },
+        );
+    }
+}
+
+fn queue_sim_log(
+    callback_url: String,
+    draft: SimLogDraft,
+    endpoint_id: Option<String>,
+    authentication: Option<protocol_simulation_common::AuthenticationAudit>,
+) {
     let reporter = REPORTER.get_or_init(|| start_reporter(callback_url));
-    match reporter.try_send(QueuedLog { draft, endpoint_id }) {
+    match reporter.try_send(QueuedLog {
+        draft,
+        endpoint_id,
+        authentication,
+    }) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
             let dropped = DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -133,6 +209,15 @@ async fn run_reporter(context: ReporterContext, mut receiver: mpsc::Receiver<Que
                         .map(|endpoint| endpoint.endpoint_id.clone())
                         .unwrap_or_else(|| "main".to_string()));
                     let mut metadata = BTreeMap::new();
+                    if let Some(authentication) = queued.authentication {
+                        match serde_json::to_value(authentication) {
+                            Ok(value) => { metadata.insert("authentication".to_string(), value); }
+                            Err(error) => {
+                                error!(%error, "failed to serialize authentication audit");
+                                return;
+                            }
+                        }
+                    }
                     metadata.insert("ruleId".to_string(), Value::String(draft.rule_id));
                     metadata.insert("nodeId".to_string(), Value::String(draft.node_id));
                     metadata.insert(

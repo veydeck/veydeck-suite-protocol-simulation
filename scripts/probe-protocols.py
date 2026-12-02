@@ -88,10 +88,12 @@ CUSTOM = {
         "credentials": [{"username": "probe", "password": "probe-secret"}],
     },
     "mysql": {
+        "authentication_method": "mysql_native_password",
         "server_version": "8.0.36",
         "credentials": [{"username": "probe", "password": "probe-secret"}],
     },
     "postgresql": {
+        "authentication_method": "password",
         "server_version": "16.2",
         "credentials": [{"username": "probe", "password": "probe-secret"}],
     },
@@ -114,7 +116,11 @@ CUSTOM = {
         "system_name": "probe.test",
     },
     "mqtt": {"allow_anonymous": True},
-    "vnc": {"protocol_version": "3.8", "security_types": ["none", "vnc_auth"]},
+    "vnc": {
+        "protocol_version": "3.8",
+        "security_types": ["none", "vnc_auth"],
+        "password": "testpass",
+    },
 }
 DEFAULT = {name: {} for name in PORTS}
 DEFAULT["dns"] = {"records": {"probe.test": "192.0.2.53"}}
@@ -335,7 +341,7 @@ def probe(name, port, config, udp=False):
                 sock.sendall(b"INFO\r\n")
                 assert reader.readline().startswith(b"-NOAUTH")
                 sock.sendall(b"AUTH wrong\r\n")
-                assert reader.readline().startswith(b"-ERR")
+                assert reader.readline().startswith(b"-WRONGPASS")
                 sock.sendall(b"AUTH probe-secret\r\n")
                 assert reader.readline() == b"+OK\r\n"
             sock.sendall(b"PI")
@@ -393,7 +399,13 @@ def probe(name, port, config, udp=False):
                 data = exact(sock, int.from_bytes(exact(sock, 4), "big") - 4)
                 return kind, data
 
-            assert message() == (b"R", struct.pack(">I", 3))
+            kind, challenge = message()
+            assert kind == b"R"
+            if challenge[:4] == struct.pack(">I", 10):
+                assert not config.get("credentials")
+                assert b"SCRAM-SHA-256" in challenge
+                return "PostgreSQL SCRAM-SHA-256 authentication challenge"
+            assert challenge == struct.pack(">I", 3)
             password = b"probe-secret\0"
             sock.sendall(b"p" + struct.pack(">I", len(password) + 4) + password)
             if not config.get("credentials"):
@@ -910,6 +922,23 @@ async def run_profile(args, name, configs):
                 "endpoints": endpoints,
                 "behavior": configs[protocol],
             }
+            if protocol == "ssh":
+                key_path = output / "ssh-host-key"
+                if not key_path.exists():
+                    subprocess.run(
+                        [
+                            "ssh-keygen",
+                            "-q",
+                            "-t",
+                            "ed25519",
+                            "-N",
+                            "",
+                            "-f",
+                            str(key_path),
+                        ],
+                        check=True,
+                    )
+                config["sshHostKey"] = key_path.read_text()
             (output / f"{protocol}.config.json").write_text(
                 json.dumps(config, indent=2) + "\n"
             )
@@ -1059,7 +1088,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", default="target/debug/protocol-simulation-engine")
     parser.add_argument("--nmap", default="nmap")
-    parser.add_argument("--nmap-data")
+    parser.add_argument("--nmap-data", default="/usr/share/nmap")
     parser.add_argument("--output", default="target/discovery-acceptance")
     parser.add_argument(
         "--profile",

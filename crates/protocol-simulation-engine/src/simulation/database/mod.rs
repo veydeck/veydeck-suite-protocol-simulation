@@ -6,10 +6,10 @@ pub use postgresql::start_postgresql_simulation;
 
 use super::common::{SimLogDraft, encode_hex, report_sim_log_async};
 use super::config::SimDatabaseConfig;
+use crate::simulation::transport::{TcpListener, TcpStream};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 pub(super) struct DatabaseContext {
@@ -36,10 +36,39 @@ pub(super) fn report(
             client_port: peer.port(),
             server_port: context.port,
             event_type: event_type.to_string(),
-            detail_summary: summary.into(),
+            detail_summary: summary.into().chars().take(448).collect(),
             payload_hex: (!payload.is_empty())
                 .then(|| encode_hex(&payload[..payload.len().min(512)])),
         },
+    );
+}
+
+/// 上报完整认证材料，摘要仅包含协议和结果。
+pub(super) fn report_authentication(
+    context: &DatabaseContext,
+    peer: SocketAddr,
+    audit: protocol_simulation_common::AuthenticationAudit,
+) {
+    super::common::report_authentication(
+        context.callback_url.clone(),
+        SimLogDraft {
+            rule_id: context.rule_id.clone(),
+            node_id: context.node_id.clone(),
+            client_ip: peer.ip().to_string(),
+            client_port: peer.port(),
+            server_port: context.port,
+            event_type: "auth_attempt".into(),
+            detail_summary: format!(
+                "Database {} authentication {}",
+                audit.mechanism,
+                match audit.outcome {
+                    protocol_simulation_common::AuthenticationOutcome::Accepted => "accepted",
+                    protocol_simulation_common::AuthenticationOutcome::Rejected => "rejected",
+                }
+            ),
+            payload_hex: None,
+        },
+        audit,
     );
 }
 
@@ -74,19 +103,25 @@ where
         port,
         config,
     });
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            result = listener.accept() => {
+            result = listener.accept(), if connections.len() < 128 => {
                 let (stream, peer) = result?;
                 let context = Arc::clone(&context);
                 let handler = handler.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     if let Err(error) = handler(context, stream, peer).await {
                         tracing::debug!(protocol, %peer, %error, "database connection ended with error");
                     }
                 });
             }
-            _ = &mut shutdown_rx => break,
+            _ = connections.join_next(), if !connections.is_empty() => {}
+            _ = &mut shutdown_rx => {
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+                break;
+            },
         }
     }
     Ok(())

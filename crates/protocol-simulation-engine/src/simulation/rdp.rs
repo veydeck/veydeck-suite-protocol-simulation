@@ -145,7 +145,7 @@ fn protocol_flags_to_string(flags: u32) -> String {
 /// 处理单个 RDP 仿真 TCP 连接。
 async fn handle_rdp_connection(
     ctx: Arc<RdpSimulationContext>,
-    mut stream: tokio::net::TcpStream,
+    mut stream: crate::simulation::transport::TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let client_ip = peer.ip().to_string();
@@ -266,7 +266,7 @@ pub async fn start_rdp_simulation(
     callback_url: String,
     node_id: String,
     _config: SimRdpConfig,
-    listener: tokio::net::TcpListener,
+    listener: crate::simulation::transport::TcpListener,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let ctx = Arc::new(RdpSimulationContext {

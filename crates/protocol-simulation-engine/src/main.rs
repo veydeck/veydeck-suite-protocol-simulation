@@ -4,9 +4,10 @@ use anyhow::Context;
 use protocol_simulation_common::{
     BoundEndpoint, EngineLaunchConfig, ProtocolId, TransportProtocol, protocol_descriptor,
 };
+use simulation::transport::TcpListener;
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, timeout};
@@ -55,9 +56,24 @@ async fn main() -> anyhow::Result<()> {
         shutdown_senders.push(shutdown_tx);
         match endpoint.transport {
             TransportProtocol::Tcp => {
-                let listener = TcpListener::bind(addr)
+                let listener = tokio::net::TcpListener::bind(addr)
                     .await
                     .with_context(|| format!("failed to bind TCP simulation listener on {addr}"))?;
+                let identity = if endpoint.endpoint_id == "tls" {
+                    Some(
+                        config
+                            .tls_identity
+                            .as_ref()
+                            .context("TLS endpoint requires an instance identity")?,
+                    )
+                } else {
+                    None
+                };
+                let listener = if identity.is_some() {
+                    TcpListener::new(listener, identity)?
+                } else {
+                    TcpListener::with_upgrade(listener, config.tls_identity.as_ref())?
+                };
                 simulations.spawn(run_tcp_simulation(
                     config.clone(),
                     endpoint,
@@ -235,6 +251,7 @@ async fn run_tcp_simulation(
                 callback_url,
                 node_id,
                 parse_rule_config(config.behavior)?,
+                config.ssh_host_key,
                 listener,
                 shutdown_rx,
             )

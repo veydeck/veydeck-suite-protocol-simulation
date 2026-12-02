@@ -1,8 +1,6 @@
 # Veydeck 协议仿真套件
 
-本仓库维护协议仿真套件源码。套件交付包、`suite.yaml`、`compose.yaml` 和套件版本发布由 `veydeck-suites` 仓库维护。
-
-Veydeck 是一个可扩展的分布式 Linux 主机运维平台，用于统一管理一台或多台 Linux 主机，并支持通过套件按需扩展平台能力。
+本仓库维护协议仿真套件的 API、引擎与控制台。套件交付清单及发布由 `veydeck-suites` 仓库维护。
 
 ## 目录
 
@@ -13,7 +11,7 @@ Veydeck 是一个可扩展的分布式 Linux 主机运维平台，用于统一�
 | `crates/protocol-simulation-common` | API 与 engine 共享模型。 |
 | `frontend` | 套件控制台前端。 |
 | `assets` | 套件图标等源资产。 |
-| `scripts` | 镜像构建脚本。 |
+| `scripts` | 镜像构建与协议验收工具。 |
 
 ## 本地开发
 
@@ -58,12 +56,14 @@ API 服务默认监听 `8080`，数据目录为 `/data`，可通过 `VEYDECK_SUI
 
 当前 v1 能力目录覆盖 HTTP、Redis、SMTP、POP3、IMAP、SSH、FTP、RDP、Telnet、MySQL、PostgreSQL、SMB、LDAP、DNS、MongoDB、Memcached、SNMP、MQTT 和 VNC。DNS 规则同时声明 53/TCP 与 53/UDP 容器端点；SNMP 声明 161/UDP 端点。实例、Agent workload、整工作负载 PCAP、engine 启动描述和审计事件均使用具名端点。
 
-MongoDB、Memcached、SNMP、MQTT 和 VNC 当前提供面向扫描识别的握手、版本或探测响应，不提供完整数据库、缓存、消息代理、SNMPv3 或远程桌面会话。
+每种协议提供一条 `<协议> 蜜罐服务` 基础规则。HTTP、邮件、SSH、FTP、Telnet、数据库、SMB、LDAP、MQTT 和 VNC 支持相应认证交互；Redis 按配置控制认证。服务数据为合成数据。RDP 仅提供 X.224 协商，VNC 提供静态虚拟画面。
+
+HTTP、邮件、FTP、LDAP、MQTT、Redis、MongoDB 支持可选 TLS 端点；MySQL 与 PostgreSQL 在主端口协商 TLS。
 
 Veydeck 会把 `/run/veydeck-agent/runtime.json` 及实例令牌以只读方式注入套件。套件 API 根据描述自动连接本地 UDS 或节点 mTLS HTTPS，不读取 Agent mode，也不接受客户端自行指定套件实例身份。
 
-套件后端通过 Suite Runtime SDK 使用 `operation-logs.write` 能力记录规则、仿真实例和抓包生命周期；查询、下载、进度和内部引擎事件不进入平台操作日志。
+套件后端通过 Suite Runtime SDK 使用 `operation-logs.write` 能力记录规则、仿真实例和抓包生命周期；查询、进度和内部引擎事件不进入平台操作日志。
 
 ## 协议识别验收
 
-19 种协议的 Banner、服务身份字段、能力边界和 Nmap/客户端复测方式见 [协议发现验收矩阵](docs/protocol-discovery.md)。
+服务识别与客户端复测见 [协议服务识别与认证验收规范](docs/protocol-discovery.md)。设计与跨仓库契约见 [Veydeck 文档仓库](https://github.com/veydeck/veydeck-docs#协议仿真文档)。

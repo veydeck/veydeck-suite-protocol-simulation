@@ -1,10 +1,16 @@
-use super::{DatabaseContext, report, run_database_simulation};
+//! PostgreSQL 启动、TLS、密码与 SCRAM 认证及有限查询。
+
+use super::{DatabaseContext, report, report_authentication, run_database_simulation};
 use crate::simulation::config::SimDatabaseConfig;
+use crate::simulation::scram::Scram;
+use crate::simulation::transport::{TcpListener, TcpStream};
 use anyhow::{Context, bail};
+use protocol_simulation_common::{
+    AuthenticationAudit, AuthenticationMaterial, AuthenticationOutcome,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const SSL_REQUEST_CODE: [u8; 4] = [4, 210, 22, 47];
@@ -121,7 +127,7 @@ fn startup_parameter<'a>(packet: &'a [u8], name: &str) -> Option<&'a str> {
         .split(|byte| *byte == 0)
         .take_while(|value| !value.is_empty())
         .collect::<Vec<_>>();
-    values.chunks_exact(2).find_map(|pair| {
+    values.as_chunks::<2>().0.iter().find_map(|pair| {
         (pair[0] == name.as_bytes())
             .then(|| std::str::from_utf8(pair[1]).ok())
             .flatten()
@@ -184,6 +190,7 @@ where
     Ok(())
 }
 
+#[cfg(test)]
 async fn serve_session<Stream, Observer>(
     config: &SimDatabaseConfig,
     stream: &mut Stream,
@@ -198,6 +205,22 @@ where
         stream.write_all(b"N").await?;
         startup = read_startup_packet(stream).await?;
     }
+    serve_session_from_startup(config, stream, startup, &mut observe, |_| {}).await
+}
+
+/// 用已经完成 TLS 协商的启动报文开始认证。
+async fn serve_session_from_startup<Stream, Observer, AuthObserver>(
+    config: &SimDatabaseConfig,
+    stream: &mut Stream,
+    startup: Vec<u8>,
+    mut observe: Observer,
+    mut observe_auth: AuthObserver,
+) -> anyhow::Result<()>
+where
+    Stream: AsyncRead + AsyncWrite + Unpin,
+    Observer: FnMut(&str, String, &[u8]),
+    AuthObserver: FnMut(AuthenticationAudit),
+{
     if startup.get(..4) != Some(PROTOCOL_VERSION_3.as_slice()) {
         let version = startup
             .get(..4)
@@ -217,31 +240,131 @@ where
         stream.write_all(&backend_message(b'E', &body)).await?;
         return Ok(());
     }
-    observe(
-        "auth_attempt",
-        "PostgreSQL startup packet received".to_string(),
-        &startup,
-    );
     let username = startup_parameter(&startup, "user").unwrap_or_default();
     let database = startup_parameter(&startup, "database").unwrap_or(username);
-    stream.write_all(&authentication_request(3)).await?;
-
-    let Some((kind, password_body)) = read_frontend_message(stream).await? else {
-        return Ok(());
-    };
-    if kind != b'p' {
-        stream
-            .write_all(&error_response("08P01", "password message expected"))
-            .await?;
-        return Ok(());
-    }
-    observe(
-        "auth_attempt",
-        format!("PostgreSQL password received for user {username}"),
-        &password_body,
+    anyhow::ensure!(
+        !username.is_empty() && username.len() <= 1024,
+        "invalid PostgreSQL startup user"
     );
-    let password = cstring(&password_body)?;
-    if !credentials_match(config, username, password) {
+    let method = config
+        .authentication_method
+        .as_deref()
+        .unwrap_or("scram-sha-256");
+    let (accepted, material) = if method == "password" {
+        stream.write_all(&authentication_request(3)).await?;
+        let Some((kind, password_body)) = read_frontend_message(stream).await? else {
+            return Ok(());
+        };
+        if kind != b'p' || password_body.len() > 4097 || !password_body.ends_with(&[0]) {
+            stream
+                .write_all(&error_response("08P01", "invalid password message"))
+                .await?;
+            return Ok(());
+        }
+        let password = cstring(&password_body)?;
+        (
+            credentials_match(config, username, password),
+            AuthenticationMaterial::Password {
+                password_hex: crate::simulation::common::encode_hex(
+                    &password_body[..password_body.len() - 1],
+                ),
+            },
+        )
+    } else {
+        let mut body = 10_u32.to_be_bytes().to_vec();
+        body.extend_from_slice(b"SCRAM-SHA-256\0\0");
+        stream.write_all(&backend_message(b'R', &body)).await?;
+        let Some((kind, initial)) = read_frontend_message(stream).await? else {
+            return Ok(());
+        };
+        let Some(separator) = initial.iter().position(|byte| *byte == 0) else {
+            stream
+                .write_all(&error_response("08P01", "invalid SASL initial response"))
+                .await?;
+            return Ok(());
+        };
+        let length = initial.get(separator + 1..separator + 5).map(|bytes| {
+            i32::from_be_bytes(bytes.try_into().expect("length field has four bytes"))
+        });
+        let first = initial.get(separator + 5..).unwrap_or_default();
+        if kind != b'p'
+            || &initial[..separator] != b"SCRAM-SHA-256"
+            || length != Some(first.len() as i32)
+            || first.len() > 1024
+        {
+            stream
+                .write_all(&error_response(
+                    "08P01",
+                    "invalid SASL mechanism or message length",
+                ))
+                .await?;
+            return Ok(());
+        }
+        let password = config
+            .credentials
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|credential| credential.username == username)
+            .map(|credential| credential.password.as_str());
+        let first = std::str::from_utf8(first).context("invalid SCRAM UTF-8")?;
+        let scram = match Scram::start(first, password) {
+            Ok(scram) => scram,
+            Err(_) => {
+                stream
+                    .write_all(&error_response("08P01", "invalid SCRAM first message"))
+                    .await?;
+                return Ok(());
+            }
+        };
+        let mut body = 11_u32.to_be_bytes().to_vec();
+        body.extend_from_slice(scram.server_first().as_bytes());
+        stream.write_all(&backend_message(b'R', &body)).await?;
+        let Some((kind, final_message)) = read_frontend_message(stream).await? else {
+            return Ok(());
+        };
+        if kind != b'p' || final_message.len() > 2048 {
+            stream
+                .write_all(&error_response("08P01", "invalid SCRAM final message"))
+                .await?;
+            return Ok(());
+        }
+        let result = match scram
+            .finish(std::str::from_utf8(&final_message).context("invalid SCRAM UTF-8")?)
+        {
+            Ok(result) => result,
+            Err(_) => {
+                stream
+                    .write_all(&error_response("08P01", "invalid SCRAM final message"))
+                    .await?;
+                return Ok(());
+            }
+        };
+        if result.accepted {
+            let mut body = 12_u32.to_be_bytes().to_vec();
+            body.extend_from_slice(result.server_final.as_bytes());
+            stream.write_all(&backend_message(b'R', &body)).await?;
+        }
+        (result.accepted, result.material)
+    };
+    observe_auth(AuthenticationAudit {
+        session_id: uuid::Uuid::now_v7().to_string(),
+        attempt_id: uuid::Uuid::now_v7().to_string(),
+        mechanism: if method == "password" {
+            "postgresql_password"
+        } else {
+            "scram_sha_256"
+        }
+        .into(),
+        identity: Some(username.into()),
+        outcome: if accepted {
+            AuthenticationOutcome::Accepted
+        } else {
+            AuthenticationOutcome::Rejected
+        },
+        material: Some(material),
+    });
+    if !accepted {
         stream
             .write_all(&error_response("28P01", "password authentication failed"))
             .await?;
@@ -337,12 +460,22 @@ async fn handle(
         "PostgreSQL client connected",
         &[],
     );
-    serve_session(
+    let mut startup = read_startup_packet(&mut stream).await?;
+    if startup.as_slice() == SSL_REQUEST_CODE {
+        if stream.can_upgrade() {
+            stream.write_all(b"S").await?;
+            stream = stream.upgrade(Vec::new()).await?;
+        } else {
+            stream.write_all(b"N").await?;
+        }
+        startup = read_startup_packet(&mut stream).await?;
+    }
+    serve_session_from_startup(
         &context.config,
         &mut stream,
-        |event_type, summary, payload| {
-            report(&context, peer, event_type, summary, payload);
-        },
+        startup,
+        |event_type, summary, payload| report(&context, peer, event_type, summary, payload),
+        |audit| report_authentication(&context, peer, audit),
     )
     .await
 }
@@ -388,6 +521,7 @@ mod tests {
             }]),
             databases: Some(vec!["postgres".to_string()]),
             query_responses: None,
+            authentication_method: Some("password".into()),
         }
     }
 

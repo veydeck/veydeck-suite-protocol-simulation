@@ -44,7 +44,9 @@ const isMailRule = computed(() =>
   ["smtp", "pop3", "imap"].includes(protocol.value),
 );
 const isCredsRule = computed(() =>
-  ["ssh", "ftp", "telnet", "mysql", "postgresql"].includes(protocol.value),
+  ["ssh", "ftp", "telnet", "mysql", "postgresql", "smb"].includes(
+    protocol.value,
+  ),
 );
 
 const fieldLabel = (field: SimulationFieldCapability) =>

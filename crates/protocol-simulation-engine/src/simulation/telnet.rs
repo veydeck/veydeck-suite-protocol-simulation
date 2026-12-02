@@ -1,9 +1,11 @@
-use super::common::{SimLogDraft, encode_hex, report_sim_log_async};
+use super::common::{
+    PasswordAuthenticationReporter, SimLogDraft, encode_hex, report_sim_log_async,
+};
 use super::config::SimTelnetConfig;
+use crate::simulation::transport::{TcpListener, TcpStream};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 struct Context {
@@ -32,7 +34,7 @@ fn report(ctx: &Context, peer: SocketAddr, event_type: &str, summary: String, pa
 }
 
 async fn read_telnet_line(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: &mut BufReader<crate::simulation::transport::OwnedReadHalf>,
 ) -> anyhow::Result<Option<String>> {
     tokio::time::timeout(super::wire::IDLE_TIMEOUT, async {
         let mut value = Vec::new();
@@ -100,24 +102,36 @@ async fn handle(ctx: Arc<Context>, stream: TcpStream, peer: SocketAddr) -> anyho
     ]
     .concat();
     write.write_all(&greeting).await?;
-    let username = read_telnet_line(&mut reader).await?.unwrap_or_default();
+    let Some(username) = read_telnet_line(&mut reader).await? else {
+        return Ok(());
+    };
     write.write_all(b"Password: ").await?;
-    let password = read_telnet_line(&mut reader).await?.unwrap_or_default();
-    let valid = ctx.config.credentials.as_ref().is_some_and(|items| {
-        items
-            .iter()
-            .any(|item| item.username == username.trim() && item.password == password.trim())
+    let password = read_telnet_line(&mut reader).await?;
+    let valid = password.as_ref().is_some_and(|password| {
+        ctx.config.credentials.as_ref().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.username == username && item.password == *password)
+        })
     });
-    report(
-        &ctx,
-        peer,
-        "auth_attempt",
-        format!(
-            "Telnet login attempt for user {} ({})",
-            username.trim(),
-            if valid { "accepted" } else { "rejected" }
-        ),
-        username.as_bytes(),
+    let authentication = PasswordAuthenticationReporter::new(
+        ctx.callback_url.clone(),
+        SimLogDraft {
+            rule_id: ctx.rule_id.clone(),
+            node_id: ctx.node_id.clone(),
+            client_ip: peer.ip().to_string(),
+            client_port: peer.port(),
+            server_port: ctx.port,
+            event_type: String::new(),
+            detail_summary: String::new(),
+            payload_hex: None,
+        },
+    );
+    authentication.record(
+        "telnet_password",
+        Some(&username),
+        password.as_ref().map(|value| value.as_bytes()),
+        valid,
     );
     if !valid {
         write.write_all(b"\r\nLogin incorrect\r\n").await?;

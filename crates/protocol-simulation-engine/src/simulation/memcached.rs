@@ -1,9 +1,9 @@
 use super::common::{SimLogDraft, report_sim_log_async};
 use super::config::SimMemcachedConfig;
+use crate::simulation::transport::{TcpListener, TcpStream};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const MAX_REQUEST_SIZE: usize = 4096;

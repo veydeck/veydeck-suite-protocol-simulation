@@ -407,13 +407,22 @@ mod tests {
                 protocol: "http".to_string(),
                 default_port: Some(8080),
                 config_json: r#"{"html":"ok"}"#.to_string(),
-                endpoints: vec![RuleEndpointProto {
-                    id: "main".to_string(),
-                    transport: "tcp".to_string(),
-                    container_port: 80,
-                    default_host_port: 8080,
-                    required: true,
-                }],
+                endpoints: vec![
+                    RuleEndpointProto {
+                        id: "main".to_string(),
+                        transport: "tcp".to_string(),
+                        container_port: 80,
+                        default_host_port: 8080,
+                        required: true,
+                    },
+                    RuleEndpointProto {
+                        id: "tls".to_string(),
+                        transport: "tcp".to_string(),
+                        container_port: 443,
+                        default_host_port: 8443,
+                        required: false,
+                    },
+                ],
             }],
         };
         let mut payload = Vec::new();
