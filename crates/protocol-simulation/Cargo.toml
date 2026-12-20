@@ -1,12 +1,14 @@
 [package]
 name = "protocol-simulation"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 edition.workspace = true
 
 [dependencies]
-protocol-simulation-common = { path = "../protocol-simulation-common" }
 veydeck-suite-runtime-sdk.workspace = true
+protocol-simulation-common = { path = "../protocol-simulation-common" }
 
+axum-server = { version = "0.7.3", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true

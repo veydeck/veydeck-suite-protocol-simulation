@@ -39,13 +39,7 @@ async fn main() -> anyhow::Result<()> {
         endpoint_count = endpoints.len(),
         "starting protocol simulation engine"
     );
-    simulation::initialize_reporter(
-        config.callback_url.clone(),
-        config.callback_token.clone(),
-        config.instance_id.clone(),
-        config.endpoints.clone(),
-    )?;
-
+    simulation::initialize_reporter(&config)?;
     let mut simulations = JoinSet::new();
     let mut shutdown_senders = Vec::with_capacity(endpoints.len());
     for endpoint in endpoints {

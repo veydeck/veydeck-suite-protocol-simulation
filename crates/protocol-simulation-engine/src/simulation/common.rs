@@ -14,7 +14,6 @@ const REPORT_CONCURRENCY: usize = 4;
 const REPORT_ATTEMPTS: usize = 3;
 
 static REPORTER: OnceLock<mpsc::Sender<QueuedLog>> = OnceLock::new();
-static REPORTER_CONTEXT: OnceLock<ReporterContext> = OnceLock::new();
 static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// 仿真交互审计日志上报草稿。
@@ -46,20 +45,56 @@ struct ReporterContext {
     endpoints: Vec<BoundEndpoint>,
 }
 
-pub(crate) fn initialize_reporter(
-    callback_url: String,
-    callback_token: String,
-    instance_id: String,
-    endpoints: Vec<BoundEndpoint>,
-) -> anyhow::Result<()> {
-    REPORTER_CONTEXT
-        .set(ReporterContext {
-            callback_url,
-            callback_token,
-            instance_id,
-            endpoints,
+/// TLS 以证书名称校验身份，连接地址由容器网络动态解析。
+struct CallbackDns(String);
+
+impl reqwest::dns::Resolve for CallbackDns {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let service = self.0.clone();
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((service, 0)).await?;
+            Ok(Box::new(addresses) as reqwest::dns::Addrs)
         })
-        .map_err(|_| anyhow::anyhow!("simulation audit reporter was already initialized"))
+    }
+}
+
+/// 回调只信任本实例的公开 CA，独立令牌不得发送到重定向目标。
+pub(crate) fn initialize_reporter(
+    config: &protocol_simulation_common::EngineLaunchConfig,
+) -> anyhow::Result<()> {
+    let mut url = reqwest::Url::parse(&config.callback_url)?;
+    anyhow::ensure!(
+        url.scheme() == "https" && !config.callback_token.is_empty(),
+        "需要 HTTPS 回调与实例凭据"
+    );
+    let service = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("缺少回调服务名"))?
+        .to_owned();
+    url.set_host(Some(&config.callback_server_name))?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_pem(
+            config.callback_ca_pem.as_bytes(),
+        )?)
+        .dns_resolver(std::sync::Arc::new(CallbackDns(service)))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let context = ReporterContext {
+        callback_url: url.into(),
+        callback_token: config.callback_token.clone(),
+        instance_id: config.instance_id.clone(),
+        endpoints: config.endpoints.clone(),
+    };
+    let (sender, receiver) = mpsc::channel(REPORT_QUEUE_CAPACITY);
+    REPORTER
+        .set(sender)
+        .map_err(|_| anyhow::anyhow!("simulation audit reporter was already initialized"))?;
+    tokio::spawn(run_reporter(client, context, receiver));
+    Ok(())
 }
 
 /// 异步向控制端上报审计日志的辅助方法。
@@ -142,12 +177,14 @@ impl PasswordAuthenticationReporter {
 }
 
 fn queue_sim_log(
-    callback_url: String,
+    _callback_url: String,
     draft: SimLogDraft,
     endpoint_id: Option<String>,
     authentication: Option<protocol_simulation_common::AuthenticationAudit>,
 ) {
-    let reporter = REPORTER.get_or_init(|| start_reporter(callback_url));
+    let Some(reporter) = REPORTER.get() else {
+        return;
+    };
     match reporter.try_send(QueuedLog {
         draft,
         endpoint_id,
@@ -169,22 +206,12 @@ fn queue_sim_log(
     }
 }
 
-/// 启动共享 HTTP 客户端和有界上报队列。
-fn start_reporter(callback_url: String) -> mpsc::Sender<QueuedLog> {
-    let (sender, receiver) = mpsc::channel(REPORT_QUEUE_CAPACITY);
-    let context = REPORTER_CONTEXT.get().cloned().unwrap_or(ReporterContext {
-        callback_url,
-        callback_token: String::new(),
-        instance_id: "unknown".to_string(),
-        endpoints: Vec::new(),
-    });
-    tokio::spawn(run_reporter(context, receiver));
-    sender
-}
-
 /// 以固定并发度消费审计事件，避免为每条事件创建无界 HTTP 任务。
-async fn run_reporter(context: ReporterContext, mut receiver: mpsc::Receiver<QueuedLog>) {
-    let client = reqwest::Client::new();
+async fn run_reporter(
+    client: reqwest::Client,
+    context: ReporterContext,
+    mut receiver: mpsc::Receiver<QueuedLog>,
+) {
     let mut requests = JoinSet::new();
 
     loop {
@@ -238,10 +265,7 @@ async fn run_reporter(context: ReporterContext, mut receiver: mpsc::Receiver<Que
                         timestamp: chrono::Utc::now().to_rfc3339(),
                     };
                     for attempt in 0..REPORT_ATTEMPTS {
-                        let mut request = client.post(&context.callback_url).json(&event);
-                        if !context.callback_token.is_empty() {
-                            request = request.bearer_auth(&context.callback_token);
-                        }
+                        let request = client.post(&context.callback_url).bearer_auth(&context.callback_token).json(&event);
                         match request.send().await {
                             Ok(response) if response.status().is_success() => break,
                             Ok(response) if response.status().is_client_error() => {

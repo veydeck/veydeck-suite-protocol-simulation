@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 /// 协议仿真引擎向套件 API 上报事件时使用的默认容器网络地址。
 pub const DEFAULT_EVENT_CALLBACK_URL: &str =
-    "http://veydeck-protocol-simulation:8080/internal/events";
+    "https://veydeck-protocol-simulation:8080/internal/events";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -448,6 +448,9 @@ pub struct EngineLaunchConfig {
     pub rule_name: String,
     pub instance_id: String,
     pub callback_url: String,
+    /// 仅传递公开信任根和平台预期的服务身份。
+    pub callback_ca_pem: String,
+    pub callback_server_name: String,
     pub callback_token: String,
     pub endpoints: Vec<BoundEndpoint>,
     pub behavior: Value,
@@ -924,7 +927,7 @@ mod tests {
     fn default_event_callback_uses_compose_service_dns_name() {
         assert_eq!(
             DEFAULT_EVENT_CALLBACK_URL,
-            "http://veydeck-protocol-simulation:8080/internal/events"
+            "https://veydeck-protocol-simulation:8080/internal/events"
         );
     }
 

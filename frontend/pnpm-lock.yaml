@@ -9,17 +9,17 @@ importers:
   .:
     dependencies:
       '@veydeck/icons':
-        specifier: 0.1.0-alpha.1
-        version: 0.1.0-alpha.1
+        specifier: 0.1.0
+        version: 0.1.0
       '@veydeck/suite-sdk':
-        specifier: 0.1.0-alpha.1
-        version: 0.1.0-alpha.1
+        specifier: 0.1.0
+        version: 0.1.0
       '@veydeck/tokens':
-        specifier: 0.1.0-alpha.1
-        version: 0.1.0-alpha.1
+        specifier: 0.1.0
+        version: 0.1.0
       '@veydeck/vue':
-        specifier: 0.1.0-alpha.2
-        version: 0.1.0-alpha.2(vue@3.5.39(typescript@6.0.3))
+        specifier: 0.1.0
+        version: 0.1.0(vue@3.5.39(typescript@6.0.3))
       '@vitejs/plugin-vue':
         specifier: ^6.0.6
         version: 6.0.7(vite@8.0.9(jiti@2.7.0))(vue@3.5.39(typescript@6.0.3))
@@ -355,20 +355,20 @@ packages:
     resolution: {integrity: sha512-UexrHGnGTpbuQHct2ExOc2ZcFbGUS9FOesCxxqdBGcpI1BxYu/LZ6U8Aq6/72XtF/qRBk9nhuGHFJIXXMhPMdw==}
     engines: {node: ^18.18.0 || ^20.9.0 || >=21.1.0}
 
-  '@veydeck/icons@0.1.0-alpha.1':
-    resolution: {integrity: sha512-2BA+gZgC0WO6JOB1y/Kqm9RDMWdhhhWAtJpJHn9eX/9t4Mk1S/tkIsDUZ4Zie+9GRR5ZRa6xAP+fJEXK/tRYEA==}
+  '@veydeck/icons@0.1.0':
+    resolution: {integrity: sha512-jDnf4tEFwZFgdWJ5fG7YWbPdsuL3VhIWBC8rWU2AvzH6ZJvgtz+/beNSSN4ieiAHjrAT8I2+tJiygz63L6p7vw==}
 
-  '@veydeck/locale@0.1.0-alpha.1':
-    resolution: {integrity: sha512-XTb5X1xRygUZ2Z7aunDUReeFLWlENq2XIjM34F7eeMK5B1GE84D5hahJ3Zc9EA35LOJy2+q9BtWP0A3KmlWBeQ==, tarball: https://registry.npmjs.org/@veydeck/locale/-/locale-0.1.0-alpha.1.tgz}
+  '@veydeck/locale@0.1.0':
+    resolution: {integrity: sha512-OLHcDuRDJzjsgUv8hXlxnrk07AXHLombbJXMxl1XEu8w5TCSCptHJGX3WQ6OjVa+aN4cd+tY8fv8w2VHadES+w==}
 
-  '@veydeck/suite-sdk@0.1.0-alpha.1':
-    resolution: {integrity: sha512-Od8bkWRatz0JiFXCwYqNY7ghH7/zEgtGSTiBtNfYSLAVCK70NmdR1idGM0RUBNI6Q9MYtaAXBuKQjzwFm+TAHQ==}
+  '@veydeck/suite-sdk@0.1.0':
+    resolution: {integrity: sha512-krCDtC0TLDMOTN9YjkCz79Ukbhnqi6CwXNcRmXPGsuX0AOjONVFYLg+zDg3Cfm9eruljFUnhiTRqEOYwZv5HhQ==}
 
-  '@veydeck/tokens@0.1.0-alpha.1':
-    resolution: {integrity: sha512-ie4L9SNDtMSpihok2ry98SUpS84fi3FFCWcipEnW61ntQIrUY5bipOVSPQuGrYZwt2jJ2apf6fQZhZ0+uo+sRA==}
+  '@veydeck/tokens@0.1.0':
+    resolution: {integrity: sha512-v4+xkgRVe6taFZkPpKfla2haZ57pKpB3GB+s0BGk6FYr65hFC0FmoCFBg5hwlrsi0RKtBrFjKaSK0Mxd+dRing==}
 
-  '@veydeck/vue@0.1.0-alpha.2':
-    resolution: {integrity: sha512-hjJK5NSM+gaXTHdC9A3Nd9YKvLQjYOTP8yyIJtGpZWwDiI6EZ0yGQYLBkwFqUgLx7nKAHwK/D/3kkd7qFq9HSA==}
+  '@veydeck/vue@0.1.0':
+    resolution: {integrity: sha512-2aVUIPKv/UntGcfaomph5Lscn/rRBEyYExEauKRFeVrwVMYiSfY+DXvTE8N176VeAbl64TdJRmkQ6zRhoVWoZw==}
     peerDependencies:
       vue: ^3.0.0
 
@@ -1345,19 +1345,19 @@ snapshots:
       '@typescript-eslint/types': 8.63.0
       eslint-visitor-keys: 5.0.1
 
-  '@veydeck/icons@0.1.0-alpha.1': {}
+  '@veydeck/icons@0.1.0': {}
 
-  '@veydeck/locale@0.1.0-alpha.1': {}
+  '@veydeck/locale@0.1.0': {}
 
-  '@veydeck/suite-sdk@0.1.0-alpha.1': {}
+  '@veydeck/suite-sdk@0.1.0': {}
 
-  '@veydeck/tokens@0.1.0-alpha.1': {}
+  '@veydeck/tokens@0.1.0': {}
 
-  '@veydeck/vue@0.1.0-alpha.2(vue@3.5.39(typescript@6.0.3))':
+  '@veydeck/vue@0.1.0(vue@3.5.39(typescript@6.0.3))':
     dependencies:
-      '@veydeck/icons': 0.1.0-alpha.1
-      '@veydeck/locale': 0.1.0-alpha.1
-      '@veydeck/tokens': 0.1.0-alpha.1
+      '@veydeck/icons': 0.1.0
+      '@veydeck/locale': 0.1.0
+      '@veydeck/tokens': 0.1.0
       vue: 3.5.39(typescript@6.0.3)
 
   '@vitejs/plugin-vue@6.0.7(vite@8.0.9(jiti@2.7.0))(vue@3.5.39(typescript@6.0.3))':

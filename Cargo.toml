@@ -6,7 +6,7 @@ resolver = "3"
 edition = "2024"
 
 [workspace.dependencies]
-veydeck-suite-runtime-sdk = "=0.1.0-alpha.1"
+veydeck-suite-runtime-sdk = "=0.1.0"
 
 anyhow = "1.0"
 axum = { version = "0.8", features = ["macros", "multipart"] }

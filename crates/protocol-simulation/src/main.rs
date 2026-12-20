@@ -1,7 +1,8 @@
 use anyhow::Context;
 use protocol_simulation as api;
 use std::net::SocketAddr;
-use tokio::net::TcpListener;
+
+mod entry;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -12,17 +13,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = api::Config::from_env();
+    let config = api::Config::from_env()?;
     let state = api::AppState::initialize(config.clone()).await?;
     let router = api::router(state);
     let addr: SocketAddr = format!("0.0.0.0:{}", config.http_port)
         .parse()
-        .context("invalid HTTP bind address")?;
-    let listener = TcpListener::bind(addr).await?;
-    tracing::info!("protocol simulation listening on {}", addr);
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .context("invalid HTTPS bind address")?;
+    entry::serve(addr, router, shutdown_signal()).await?;
     Ok(())
 }
 

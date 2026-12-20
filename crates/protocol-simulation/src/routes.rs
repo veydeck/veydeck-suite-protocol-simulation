@@ -24,8 +24,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
-use tower_http::trace::{DefaultMakeSpan, TraceLayer};
-use tracing::Level;
 use uuid::Uuid;
 use veydeck_suite_runtime::{
     OperationEvent, OperationImpact, OperationOutcome, OperationTarget, ParameterValue,
@@ -90,11 +88,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(api)
         .fallback_service(frontend)
         .layer(CorsLayer::permissive())
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
-                .on_failure(()),
-        )
         .with_state(state)
 }
 
@@ -449,6 +442,8 @@ async fn deploy_instance(
         rule_id: rule.id.clone(),
         rule_name: rule.name.clone(),
         instance_id: instance_id.clone(),
+        callback_ca_pem: state.config.callback_ca_pem.clone(),
+        callback_server_name: state.config.callback_server_name.clone(),
         callback_url: state.config.event_callback_url.clone(),
         callback_token,
         endpoints: instance
@@ -1529,6 +1524,8 @@ mod tests {
             suite_id: "veydeck.protocol-simulation".to_string(),
             suite_instance_id: "suite-instance-1".to_string(),
             engine_image: "protocol-simulation-engine:test".to_string(),
+            callback_ca_pem: String::new(),
+            callback_server_name: String::new(),
             event_callback_url: protocol_simulation_common::DEFAULT_EVENT_CALLBACK_URL.to_string(),
             audit_max_per_instance: 10_000,
         })

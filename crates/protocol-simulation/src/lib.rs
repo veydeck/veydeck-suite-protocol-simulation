@@ -29,6 +29,8 @@ pub struct Config {
     pub suite_instance_id: String,
     pub engine_image: String,
     pub event_callback_url: String,
+    pub callback_ca_pem: String,
+    pub callback_server_name: String,
     pub audit_max_per_instance: usize,
 }
 
@@ -65,7 +67,7 @@ impl InstanceLifecycleLocks {
 }
 
 impl Config {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> anyhow::Result<Self> {
         let http_port = env_parse("PORT", 8080);
         let data_dir = PathBuf::from(env_string("VEYDECK_SUITE_DATA_DIR", "/data"));
         let frontend_dir = PathBuf::from(env_string("VEYDECK_FRONTEND_DIR", "/app/public"));
@@ -83,7 +85,13 @@ impl Config {
         let event_callback_url = env_string("VEYDECK_SIM_CALLBACK_URL", DEFAULT_EVENT_CALLBACK_URL);
         let audit_max_per_instance = audit_max_per_instance_from_env();
 
-        Self {
+        anyhow::ensure!(
+            event_callback_url.starts_with("https://"),
+            "事件回调必须使用 HTTPS"
+        );
+        Ok(Self {
+            callback_ca_pem: std::fs::read_to_string(std::env::var("VEYDECK_ENTRY_TLS_CA_FILE")?)?,
+            callback_server_name: std::env::var("VEYDECK_ENTRY_TLS_SERVER_NAME")?,
             http_port,
             data_dir,
             frontend_dir,
@@ -93,7 +101,7 @@ impl Config {
             engine_image,
             event_callback_url,
             audit_max_per_instance,
-        }
+        })
     }
 }
 
@@ -209,6 +217,8 @@ mod tests {
             suite_id: "veydeck.protocol-simulation".to_string(),
             suite_instance_id: "instance-1".to_string(),
             engine_image: "protocol-simulation-engine:test".to_string(),
+            callback_ca_pem: String::new(),
+            callback_server_name: String::new(),
             event_callback_url: DEFAULT_EVENT_CALLBACK_URL.to_string(),
             audit_max_per_instance: DEFAULT_AUDIT_MAX_PER_INSTANCE,
         };
@@ -237,6 +247,8 @@ mod tests {
             suite_id: "veydeck.protocol-simulation".to_string(),
             suite_instance_id: "instance-1".to_string(),
             engine_image: "protocol-simulation-engine:test".to_string(),
+            callback_ca_pem: String::new(),
+            callback_server_name: String::new(),
             event_callback_url: DEFAULT_EVENT_CALLBACK_URL.to_string(),
             audit_max_per_instance: DEFAULT_AUDIT_MAX_PER_INSTANCE,
         };
