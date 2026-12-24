@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 一键同步套件自身版本和锁文件，需要 Python 3.11 或更高版本。
+# 同步套件版本、锁文件和发布运行名称，需要 Python 3.11 或更高版本。
 if [[ $# -ne 1 ]]; then
-  echo "用法：$0 <版本> | --print" >&2
+  echo "用法：$0 <版本> | --print | --check" >&2
   exit 1
 fi
 
@@ -38,7 +38,8 @@ def update(path, pattern, replacement):
 
 try:
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
-    if version == "--print":
+    check = version == "--check"
+    if check or version == "--print":
         version = workspace["package"]["version"]
     match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", version)
     if not match or len(version) > 128:
@@ -71,6 +72,25 @@ try:
         if path.endswith((".toml", ".lock")):
             tomllib.loads(updated)
 
+    # Actions 在任务启动前确定运行名称，需在设置版本时同步。
+    update(
+        ".github/workflows/publish-image.yml",
+        r"^(run-name: Publish veydeck/protocol-simulation:)[^\s]+$",
+        lambda m: m[1] + version,
+    )
+    update(
+        ".github/workflows/publish-engine-image.yml",
+        r"^(run-name: Publish veydeck/protocol-simulation-engine:)[^\s]+$",
+        lambda m: m[1] + version,
+    )
+
+    if check:
+        for path, (before, after) in pending.items():
+            if before != after:
+                raise ValueError(f"{path} 与套件版本 {version} 不一致，请运行 ./set-version.sh {version}")
+        print(version)
+        sys.exit(0)
+
     written = []
     try:
         for path, (original, updated) in pending.items():
@@ -79,7 +99,8 @@ try:
                 (root / path).write_text(updated)
     except OSError:
         for path in written:
-            (root / path).write_text(pending[path][0])
+            if (root / path).read_text() != pending[path][0]:
+                (root / path).write_text(pending[path][0])
         raise
     print(f"套件版本已同步为 {version}，更新 {len(written)} 个文件。")
     for path in written:

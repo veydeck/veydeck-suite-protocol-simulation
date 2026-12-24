@@ -33,6 +33,8 @@ API 服务默认监听 `8080`，数据目录为 `/data`，可通过 `VEYDECK_SUI
 
 根目录 `Cargo.toml` 中的 `[workspace.package]` 统一定义套件版本。使用 Python 3.11 或更高版本运行 `./set-version.sh --print` 查看版本，运行 `./set-version.sh <版本号>` 更新工作区版本和 `Cargo.lock` 中的成员版本。版本号不带 `v` 前缀。
 
+设置版本时会同步更新管理镜像和引擎镜像的 GitHub Actions 运行名称（`Publish 镜像仓库:版本`）。发布前自动执行 `./set-version.sh --check`，版本不一致时停止发布。
+
 两个镜像仍可独立构建和发布。构建脚本和发布工作流自动读取工作区版本，无需手动填写标签。
 
 默认镜像名：

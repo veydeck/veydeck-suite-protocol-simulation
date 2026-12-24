@@ -1,4 +1,5 @@
 name: Publish Image
+run-name: Publish veydeck/protocol-simulation:0.1.0-alpha.5
 
 on:
   workflow_dispatch:
@@ -15,7 +16,7 @@ jobs:
 
       - name: Read workspace version
         run: |
-          version="$(./set-version.sh --print)"
+          version="$(./set-version.sh --check)"
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Validate release tag
