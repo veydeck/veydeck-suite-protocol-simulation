@@ -33,5 +33,6 @@
     "npm-run-all2": "^8.0.4",
     "prettier": "3.8.3",
     "vue-tsc": "^3.2.7"
-  }
+  },
+  "packageManager": "pnpm@12.29.0"
 }
