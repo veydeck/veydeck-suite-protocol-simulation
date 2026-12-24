@@ -72,18 +72,27 @@ const activeTabModel = computed({
   },
 });
 
-/** 顶部主导航由组件库统一提供材质、焦点与键盘行为。 */
+/** 顶部主导航由组件库统一提供选中状态、焦点与键盘行为。 */
 const simulationTabs = computed(() => [
   { name: "deployments", label: t("app.simulation.tabs.deployments") },
   { name: "rules", label: t("app.simulation.tabs.rules") },
 ]);
 
-/** 非列表业务操作的全局加载状态。 */
-const isLoading = ref(false);
-
-/** 各页签表格区域的独立加载状态，避免列表刷新遮挡整个应用。 */
-const deploymentsLoading = ref(false);
-const rulesLoading = ref(false);
+/** 只在实际请求对应的控件中展示忙碌状态。 */
+const deletingRule = ref<number | null>(null);
+const downloading = ref<string | null>(null);
+const deploymentsLoading = ref(false),
+  deploymentsReady = ref(false),
+  deploymentsFailed = ref(false);
+const rulesLoading = ref(false),
+  rulesReady = ref(false),
+  rulesFailed = ref(false);
+const packageReady = ref(false),
+  packageLoading = ref(false),
+  packageFailed = ref(false);
+let rulesRequest = 0,
+  instanceRequest = 0,
+  packageRequest = 0;
 
 const confirmationState = ref({
   visible: false,
@@ -444,7 +453,7 @@ const instanceColumns = computed<VeyTableColumn[]>(() => [
   {
     prop: "endpoints",
     label: t("app.simulation.deployments.port"),
-    width: 180,
+    width: 154,
     align: "center",
     slot: "endpoints",
   },
@@ -500,16 +509,24 @@ const currentPackage = ref<SimRulePackage | null>(null);
 const packageFileInput = ref<HTMLInputElement | null>(null);
 const isUploadingPackage = ref(false);
 
+/** 未导入和读取失败分别处理，后者保留已知的版本信息。 */
 const loadCurrentPackage = async () => {
+  const request = ++packageRequest;
+  packageLoading.value = true;
   try {
     const res = await simulationApi.getCurrentRulePackage();
-    if (res.success && res.data) {
-      currentPackage.value = res.data;
-    } else {
-      currentPackage.value = null;
-    }
+    if (request !== packageRequest) return;
+    if (!res.success) throw new Error();
+    currentPackage.value = res.data ?? null;
+    packageReady.value = true;
+    packageFailed.value = false;
   } catch {
-    currentPackage.value = null;
+    if (request === packageRequest) {
+      packageFailed.value = true;
+      notificationStore.error(t("common.packageFailed"));
+    }
+  } finally {
+    if (request === packageRequest) packageLoading.value = false;
   }
 };
 
@@ -570,17 +587,23 @@ const handleUploadPackage = async (event: Event) => {
 /**
  * 异步拉取并加载数据库中存储的协议仿真规则列表
  */
-const loadRules = async (silent = false) => {
-  if (!silent) rulesLoading.value = true;
+const loadRules = async () => {
+  const request = ++rulesRequest;
+  rulesLoading.value = true;
   try {
     const res = await simulationApi.listRules();
-    if (res.success && res.data) {
-      rules.value = res.data;
-    }
+    if (request !== rulesRequest) return;
+    if (!res.success || !res.data) throw new Error();
+    rules.value = res.data;
+    rulesReady.value = true;
+    rulesFailed.value = false;
   } catch {
-    notificationStore.error(t("app.simulation.rules.messages.loadFailed"));
+    if (request === rulesRequest) {
+      rulesFailed.value = true;
+      notificationStore.error(t("app.simulation.rules.messages.loadFailed"));
+    }
   } finally {
-    if (!silent) rulesLoading.value = false;
+    if (request === rulesRequest) rulesLoading.value = false;
   }
 };
 
@@ -608,32 +631,62 @@ const loadNodes = async () => {
  */
 const loadNodeInstances = async (silent = false) => {
   if (!selectedNodeId.value) return;
-  selectedInstanceIds.value = [];
-  if (!silent) deploymentsLoading.value = true;
+  const request = ++instanceRequest;
+  deploymentsLoading.value = true;
   try {
-    const instRes = await simulationApi.listInstances();
-    if (instRes.success && instRes.data) {
-      instances.value = instRes.data;
-      prunePcapStartClientTimes();
-    }
-  } catch {
-    notificationStore.error(
-      t("app.simulation.deployments.messages.loadInstancesFailed"),
+    const result = await simulationApi.listInstances();
+    if (request !== instanceRequest) return;
+    if (!result.success || !result.data) throw new Error();
+    instances.value = result.data;
+    const present = new Set(result.data.map((item) => item.instanceId));
+    selectedInstanceIds.value = selectedInstanceIds.value.filter((id) =>
+      present.has(id),
     );
+    prunePcapStartClientTimes();
+    deploymentsReady.value = true;
+    deploymentsFailed.value = false;
+  } catch {
+    if (request !== instanceRequest) return;
+    if (!silent || !deploymentsFailed.value)
+      notificationStore.error(
+        t("app.simulation.deployments.messages.loadInstancesFailed"),
+      );
+    deploymentsFailed.value = true;
   } finally {
-    if (!silent) deploymentsLoading.value = false;
+    if (request === instanceRequest) deploymentsLoading.value = false;
   }
 };
 
+/** 首屏实例名称复用规则列表，首次进入规则页只补读尚未加载的库信息。 */
+const listBusy = computed(() =>
+  activeTab.value === "rules"
+    ? rulesLoading.value || packageLoading.value
+    : deploymentsLoading.value,
+);
+const listFailed = computed(() =>
+  activeTab.value === "rules"
+    ? rulesFailed.value || packageFailed.value
+    : deploymentsFailed.value || rulesFailed.value,
+);
+function refreshTab() {
+  if (activeTab.value === "rules") {
+    if (!packageLoading.value) void loadCurrentPackage();
+    if (!rulesLoading.value) void loadRules();
+  } else if (!deploymentsLoading.value) {
+    void loadNodeInstances();
+    if (rulesFailed.value && !rulesLoading.value) void loadRules();
+  }
+}
+
+let visitedRules = false;
 watch(activeTab, (tab) => {
   if (tab === "rules") {
-    void loadCurrentPackage();
-    void loadRules();
+    if (!packageLoading.value) void loadCurrentPackage();
+    if ((visitedRules || rulesFailed.value) && !rulesLoading.value)
+      void loadRules();
+    visitedRules = true;
     scheduleRulesPageSizeUpdate();
-  } else if (tab === "deployments") {
-    void loadNodes();
-    void loadNodeInstances();
-  }
+  } else refreshTab();
 });
 
 /** 秒级递增的系统当前时间戳，用于本地实时倒计时/正计时运算 */
@@ -850,7 +903,6 @@ onMounted(() => {
 
   void loadProtocols();
   void loadNodes();
-  void loadCurrentPackage();
   void loadRules();
   void loadNodeInstances();
 
@@ -868,6 +920,7 @@ onMounted(() => {
     if (
       activeTab.value === "deployments" &&
       hasExpiredCapture &&
+      !deploymentsLoading.value &&
       !refreshingExpiredCaptures
     ) {
       refreshingExpiredCaptures = true;
@@ -879,6 +932,9 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  ++instanceRequest;
+  ++rulesRequest;
+  ++packageRequest;
   registerConfirmationHandler(null);
   resolveConfirmation(false);
   rulesTableResizeObserver?.disconnect();
@@ -1477,7 +1533,6 @@ const handleCreateRule = async () => {
   }
 
   isCreatingRule.value = true;
-  isLoading.value = true;
   try {
     let config: unknown;
     try {
@@ -1512,7 +1567,6 @@ const handleCreateRule = async () => {
     notificationStore.error(t("app.simulation.rules.messages.createError"));
   } finally {
     isCreatingRule.value = false;
-    isLoading.value = false;
   }
 };
 
@@ -1537,7 +1591,7 @@ const handleDeleteRule = async (id: number, name: string) => {
   );
   if (!confirmed) return;
 
-  isLoading.value = true;
+  deletingRule.value = id;
   try {
     const res = await simulationApi.deleteRule(id);
     if (res.success) {
@@ -1553,7 +1607,7 @@ const handleDeleteRule = async (id: number, name: string) => {
   } catch {
     notificationStore.error(t("app.simulation.rules.messages.deleteError"));
   } finally {
-    isLoading.value = false;
+    deletingRule.value = null;
   }
 };
 
@@ -1574,6 +1628,7 @@ const handleShowInstanceRuleDetail = async (row: SimInstance) => {
   let rule = rules.value.find((r) => r.id === row.ruleId);
   if (!rule) {
     await loadRules();
+    if (rulesFailed.value) return;
     rule = rules.value.find((r) => r.id === row.ruleId);
   }
   if (rule) {
@@ -1996,7 +2051,8 @@ const getFriendlyPcapFilename = (row: SimInstance) =>
  */
 const handleDownloadPcap = async (row: SimInstance) => {
   if (!row.pcapFilePath) return;
-  isLoading.value = true;
+  if (downloading.value) return;
+  downloading.value = row.instanceId;
   try {
     const blob = await simulationApi.downloadPcap(row.instanceId);
     const friendlyFilename = getFriendlyPcapFilename(row);
@@ -2015,7 +2071,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
   } catch {
     notificationStore.error(t("app.simulation.logs.messages.downloadFailed"));
   } finally {
-    isLoading.value = false;
+    downloading.value = null;
   }
 };
 </script>
@@ -2033,6 +2089,13 @@ const handleDownloadPcap = async (row: SimInstance) => {
         :tabs="simulationTabs"
         data-ui="simulation-tabs"
       />
+      <VeyButton
+        size="small"
+        data-ui="refresh-list"
+        :disabled="listBusy"
+        @click="refreshTab"
+        >{{ t(listFailed ? "common.retry" : "common.refresh") }}</VeyButton
+      >
     </div>
 
     <!-- 主交互面板 -->
@@ -2060,21 +2123,29 @@ const handleDownloadPcap = async (row: SimInstance) => {
         </VeySelectionBar>
 
         <div class="main-panel flex-column flex-1" data-slot="content">
-          <div class="table-body-region flex-1 overflow-auto">
+          <div
+            class="table-body-region flex-1 overflow-auto"
+            :aria-busy="deploymentsLoading"
+          >
             <VeyTable
               :data="instances"
+              row-key="instanceId"
               :columns="instanceColumns"
               border
               data-ui="sim-deployments-table"
             >
               <template #selectionHeader>
                 <VeyCheckbox
+                  :aria-label="t('common.selectAll')"
                   :model-value="isAllSelected"
                   @change="handleSelectAll"
                 />
               </template>
               <template #selection="{ row }">
                 <VeyCheckbox
+                  :aria-label="
+                    t('common.selectInstance', { name: row.instanceId })
+                  "
                   :model-value="selectedInstanceIds.includes(row.instanceId)"
                   :disabled="isUndeploying(row.instanceId)"
                   @change="(val) => handleSelectChange(row.instanceId, val)"
@@ -2090,7 +2161,9 @@ const handleDownloadPcap = async (row: SimInstance) => {
                     class="capturing-row-indicator"
                     :title="t('app.simulation.forensic.liveRecording')"
                   ></span>
-                  <span
+                  <button
+                    type="button"
+                    data-ui="instance-rule"
                     class="rule-link-text mono"
                     @click="handleShowInstanceRuleDetail(row)"
                   >
@@ -2098,7 +2171,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
                       getRuleName(rules.find((p) => p.id === row.ruleId)) ||
                       row.ruleId
                     }}
-                  </span>
+                  </button>
                 </div>
               </template>
               <template #status="{ row }">
@@ -2165,20 +2238,16 @@ const handleDownloadPcap = async (row: SimInstance) => {
                   </template>
                   <template v-else-if="toInstance(row).pcapStatus === 'ready'">
                     <div class="ready-wrapper">
-                      <a
-                        href="#"
-                        class="download-btn-link"
+                      <VeyButton
+                        type="primary"
+                        size="small"
                         data-ui="download-pcap"
-                        @click.prevent="handleDownloadPcap(toInstance(row))"
+                        :disabled="!!downloading"
+                        :loading="downloading === row.instanceId"
+                        @click="handleDownloadPcap(toInstance(row))"
                       >
-                        <VeyButton
-                          type="primary"
-                          size="small"
-                          class="download-pulse-btn"
-                        >
-                          {{ t("app.simulation.forensic.downloadBtn") }}
-                        </VeyButton>
-                      </a>
+                        {{ t("app.simulation.forensic.downloadBtn") }}
+                      </VeyButton>
                       <VeyButton
                         type="danger"
                         size="small"
@@ -2208,19 +2277,28 @@ const handleDownloadPcap = async (row: SimInstance) => {
               </template>
               <template #actions="{ row }">
                 <VeyActionMenu
+                  data-ui="instance-menu"
                   :label="t('common.actions')"
                   :actions="instanceActions(toInstance(row))"
                   :disabled="isUndeploying(toInstance(row).instanceId)"
                 />
               </template>
               <template #empty>
-                <div class="empty-placeholder">
-                  {{ t("app.simulation.deployments.emptyTip") }}
+                <div class="table-state">
+                  <div v-if="deploymentsReady" class="empty-placeholder">
+                    {{ t("app.simulation.deployments.emptyTip") }}
+                  </div>
+                  <VeyButton
+                    v-else-if="listFailed && !listBusy"
+                    data-ui="retry-list"
+                    @click="refreshTab"
+                    >{{ t("common.retry") }}</VeyButton
+                  >
                 </div>
               </template>
             </VeyTable>
             <VeyLoading
-              :loading="deploymentsLoading"
+              :loading="deploymentsLoading && !deploymentsReady"
               cover
               data-ui="sim-deployments-loading"
             />
@@ -2241,6 +2319,8 @@ const handleDownloadPcap = async (row: SimInstance) => {
             }}</span>
             <VeyInput
               v-model="rulesFilter.name"
+              data-ui="filter-name"
+              :aria-label="t('app.simulation.rules.filters.name')"
               :placeholder="t('app.simulation.rules.filters.placeholderName')"
               style="width: 180px"
             />
@@ -2251,6 +2331,8 @@ const handleDownloadPcap = async (row: SimInstance) => {
             }}</span>
             <VeyInput
               v-model="rulesFilter.cve"
+              data-ui="filter-cve"
+              :aria-label="t('app.simulation.rules.filters.cve')"
               :placeholder="t('app.simulation.rules.filters.placeholderCve')"
               style="width: 160px"
             />
@@ -2261,6 +2343,8 @@ const handleDownloadPcap = async (row: SimInstance) => {
             }}</span>
             <VeySelect
               v-model="rulesFilter.category"
+              data-ui="filter-category"
+              :aria-label="t('app.simulation.rules.filters.category')"
               :options="categoryFilterOptions"
               style="width: 130px"
             />
@@ -2271,6 +2355,8 @@ const handleDownloadPcap = async (row: SimInstance) => {
             }}</span>
             <VeySelect
               v-model="rulesFilter.protocol"
+              data-ui="filter-protocol"
+              :aria-label="t('app.simulation.rules.filters.protocol')"
               :options="protocolFilterOptions"
               style="width: 110px"
             />
@@ -2280,6 +2366,8 @@ const handleDownloadPcap = async (row: SimInstance) => {
             <VeyButton
               type="secondary"
               size="small"
+              data-ui="rule-package-upload"
+              :disabled="!packageReady || packageFailed || packageLoading"
               :loading="isUploadingPackage"
               @click="triggerPackageUpload"
             >
@@ -2289,8 +2377,13 @@ const handleDownloadPcap = async (row: SimInstance) => {
                   : t("app.simulation.rules.package.importBtn")
               }}
             </VeyButton>
-            <VeyButton type="primary" size="small" @click="openNewRuleDialog">
-              + {{ t("app.simulation.rules.newBtn") }}
+            <VeyButton
+              type="primary"
+              size="small"
+              data-ui="create-rule"
+              @click="openNewRuleDialog"
+            >
+              {{ t("app.simulation.rules.newBtn") }}
             </VeyButton>
             <input
               type="file"
@@ -2305,10 +2398,12 @@ const handleDownloadPcap = async (row: SimInstance) => {
         <div class="main-panel flex-column flex-1" data-slot="content">
           <div
             ref="rulesTableRegionRef"
+            :aria-busy="rulesLoading || packageLoading"
             class="table-body-region flex-1 overflow-auto"
           >
             <VeyTable
               :data="pagedRules"
+              row-key="id"
               :columns="extendedRuleColumns"
               border
               data-ui="sim-rules-table"
@@ -2360,7 +2455,10 @@ const handleDownloadPcap = async (row: SimInstance) => {
                   <VeyButton
                     type="danger"
                     size="small"
-                    :disabled="row.id <= BUILTIN_RULE_MAX_ID"
+                    :disabled="
+                      row.id <= BUILTIN_RULE_MAX_ID || deletingRule !== null
+                    "
+                    :loading="deletingRule === row.id"
                     @click="handleDeleteRule(row.id, getRuleName(row))"
                   >
                     {{ t("common.delete") }}
@@ -2368,61 +2466,83 @@ const handleDownloadPcap = async (row: SimInstance) => {
                 </div>
               </template>
               <template #empty>
-                <div
-                  v-if="!currentPackage && rules.length === 0"
-                  class="empty-placeholder flex-column flex-align-center gap-layout"
-                  style="
-                    padding: 60px 0;
-                    display: flex;
-                    flex-direction: column;
-                    align-items: center;
-                    gap: 16px;
-                  "
-                >
+                <div class="table-state">
                   <div
-                    style="
-                      font-size: 14px;
-                      color: var(--text-color-secondary, #666);
-                      text-align: center;
-                      max-width: 480px;
-                      line-height: 1.6;
+                    v-if="
+                      rulesReady &&
+                      packageReady &&
+                      !currentPackage &&
+                      rules.length === 0
                     "
-                  >
-                    {{ t("app.simulation.rules.package.emptyGuide") }}
-                  </div>
-                  <div
-                    class="flex-layout gap-layout flex-justify-center"
+                    class="empty-placeholder flex-column flex-align-center gap-layout"
                     style="
+                      padding: 60px 0;
                       display: flex;
-                      gap: 12px;
-                      justify-content: center;
-                      margin-top: 8px;
+                      flex-direction: column;
+                      align-items: center;
+                      gap: 16px;
                     "
                   >
-                    <VeyButton
-                      type="primary"
-                      size="small"
-                      :loading="isUploadingPackage"
-                      @click="triggerPackageUpload"
+                    <div
+                      style="
+                        font-size: 14px;
+                        color: var(--vdl-text-secondary);
+                        text-align: center;
+                        max-width: 480px;
+                        line-height: 1.6;
+                      "
                     >
-                      {{ t("app.simulation.rules.package.importBtn") }}
-                    </VeyButton>
-                    <VeyButton
-                      type="secondary"
-                      size="small"
-                      @click="openNewRuleDialog"
+                      {{ t("app.simulation.rules.package.emptyGuide") }}
+                    </div>
+                    <div
+                      class="flex-layout gap-layout flex-justify-center"
+                      style="
+                        display: flex;
+                        gap: 12px;
+                        justify-content: center;
+                        margin-top: 8px;
+                      "
                     >
-                      {{ t("app.simulation.rules.newBtn") }}
-                    </VeyButton>
+                      <VeyButton
+                        type="primary"
+                        size="small"
+                        :disabled="packageFailed || packageLoading"
+                        :loading="isUploadingPackage"
+                        @click="triggerPackageUpload"
+                      >
+                        {{ t("app.simulation.rules.package.importBtn") }}
+                      </VeyButton>
+                      <VeyButton
+                        type="secondary"
+                        size="small"
+                        @click="openNewRuleDialog"
+                      >
+                        {{ t("app.simulation.rules.newBtn") }}
+                      </VeyButton>
+                    </div>
                   </div>
-                </div>
-                <div v-else class="empty-placeholder">
-                  {{ t("app.simulation.rules.empty") }}
+                  <div
+                    v-else-if="rulesReady && (rules.length || packageReady)"
+                    class="empty-placeholder"
+                  >
+                    {{
+                      t(rules.length ? "common.noMatches" : "common.noRules")
+                    }}
+                  </div>
+                  <VeyButton
+                    v-else-if="listFailed && !listBusy"
+                    data-ui="retry-list"
+                    @click="refreshTab"
+                    >{{ t("common.retry") }}</VeyButton
+                  >
                 </div>
               </template>
             </VeyTable>
             <VeyLoading
-              :loading="rulesLoading"
+              :loading="
+                (!rulesReady && rulesLoading) ||
+                (!packageReady && packageLoading && !rules.length)
+              "
               cover
               data-ui="sim-rules-loading"
             />
@@ -2439,7 +2559,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
               class="flex-layout flex-align-center"
               style="
                 font-size: 12px;
-                color: #666;
+                color: var(--vdl-text-secondary);
                 display: flex;
                 align-items: center;
                 gap: 16px;
@@ -2449,22 +2569,19 @@ const handleDownloadPcap = async (row: SimInstance) => {
                 class="flex-layout flex-align-center"
                 style="display: flex; align-items: center; gap: 8px"
               >
-                <span style="font-weight: bold; color: var(--text-color, #333)">
+                <span style="font-weight: bold; color: var(--vdl-text-primary)">
                   {{ t("app.simulation.rules.package.current") }}:
                 </span>
                 <span
                   class="mono"
-                  style="
-                    color: var(--primary-color, #1890ff);
-                    font-family: monospace;
-                  "
+                  style="color: var(--vdl-primary); font-family: monospace"
                 >
                   v{{ currentPackage.version }}
                 </span>
               </div>
               <span
                 style="
-                  border-left: 1px solid #e0e0e0;
+                  border-left: 1px solid var(--vdl-border-default);
                   padding-left: 12px;
                   height: 12px;
                   display: inline-flex;
@@ -2476,7 +2593,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
               </span>
               <span
                 style="
-                  border-left: 1px solid #e0e0e0;
+                  border-left: 1px solid var(--vdl-border-default);
                   padding-left: 12px;
                   height: 12px;
                   display: inline-flex;
@@ -2487,11 +2604,15 @@ const handleDownloadPcap = async (row: SimInstance) => {
                 {{ formatDateTime(currentPackage.importedAt) }}
               </span>
             </div>
-            <div v-else style="font-size: 12px; color: #999">
+            <div
+              v-else-if="packageReady"
+              style="font-size: 12px; color: var(--vdl-text-muted)"
+            >
               {{ t("app.simulation.rules.package.notImported") }}
             </div>
 
             <VeyPagination
+              v-if="rulesReady"
               :current-page="rulesCurrentPage"
               :total-pages="rulesTotalPages"
               @page-change="(p) => (rulesCurrentPage = p)"
@@ -3101,6 +3222,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
           </VeyButton>
           <VeyButton
             type="primary"
+            :loading="isCreatingRule"
             :disabled="isCreatingRule"
             @click="handleCreateRule"
           >
@@ -3128,7 +3250,6 @@ const handleDownloadPcap = async (row: SimInstance) => {
     />
 
     <!-- 加载等待遮罩 -->
-    <VeyLoading :loading="isLoading" cover />
   </div>
 </template>
 
@@ -3151,11 +3272,11 @@ const handleDownloadPcap = async (row: SimInstance) => {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  border-bottom: 1px solid var(--vdl-border-subtle);
   min-height: 42px;
 }
 
-/* 主导航直接消费组件库材质，避免自绘实色选中块。 */
+/* 主导航与下方内容共用分隔线。 */
 :deep([data-ui="simulation-tabs"] .vl-tabs-nav) {
   border-bottom: 0;
 }
@@ -3219,11 +3340,11 @@ const handleDownloadPcap = async (row: SimInstance) => {
 }
 
 .border-bottom {
-  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  border-bottom: 1px solid var(--vdl-border-subtle);
 }
 
 .border-top {
-  border-top: 1px solid rgba(148, 163, 184, 0.12);
+  border-top: 1px solid var(--vdl-border-subtle);
 }
 
 .overflow-auto {
@@ -3310,7 +3431,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
 
 .card-box {
   background: var(--vdl-bg-card);
-  border: 1px solid rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--vdl-border-subtle);
   border-radius: var(--vdl-radius-md);
   padding: var(--vdl-space-4);
 }
@@ -3341,7 +3462,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
 
 .code-preview {
   margin: 0;
-  background: rgba(8, 14, 24, 0.5);
+  background: var(--vdl-bg-muted);
   padding: var(--vdl-space-3);
   border-radius: var(--vdl-radius-sm);
   color: var(--vdl-text-secondary);
@@ -3403,7 +3524,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
 
 .dialog-panel {
   width: 500px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--vdl-shadow-panel);
   border-radius: var(--vdl-radius-lg);
   overflow: hidden;
   animation: scaleUp 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
@@ -3444,11 +3565,10 @@ const handleDownloadPcap = async (row: SimInstance) => {
 
 .mini-tab-box {
   display: flex;
-  background-color: rgba(8, 14, 24, 0.6);
+  background-color: var(--vdl-bg-muted);
   border: 1px solid var(--vdl-border-subtle);
   border-radius: var(--vdl-radius-md);
   padding: 2px;
-  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.3);
 }
 
 .mini-tab-btn {
@@ -3465,13 +3585,12 @@ const handleDownloadPcap = async (row: SimInstance) => {
 
 .mini-tab-btn:hover {
   color: var(--vdl-text-primary);
-  background-color: rgba(148, 163, 184, 0.05);
+  background-color: var(--vdl-bg-hover);
 }
 
 .mini-tab-btn.active {
   background-color: var(--vdl-bg-card);
   color: var(--vdl-primary);
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
 }
 
 @keyframes scaleUp {
@@ -3613,11 +3732,6 @@ const handleDownloadPcap = async (row: SimInstance) => {
   gap: 8px;
 }
 
-.download-btn-link {
-  text-decoration: none;
-  display: inline-flex;
-}
-
 .rule-name-cell {
   display: flex;
   align-items: center;
@@ -3626,6 +3740,9 @@ const handleDownloadPcap = async (row: SimInstance) => {
 }
 
 .rule-link-text {
+  background: transparent;
+  border: 0;
+  padding: 0;
   color: var(--vdl-primary);
   text-decoration: none;
   cursor: pointer;
@@ -3645,23 +3762,6 @@ const handleDownloadPcap = async (row: SimInstance) => {
   display: inline-block;
   position: relative;
   flex-shrink: 0;
-  box-shadow: 0 0 0 0 rgba(255, 94, 122, 0.7);
-  animation: pulse-recording 1.2s infinite cubic-bezier(0.4, 0, 0.6, 1);
-}
-
-@keyframes pulse-recording {
-  0% {
-    transform: scale(0.9);
-    box-shadow: 0 0 0 0 rgba(255, 94, 122, 0.6);
-  }
-  60% {
-    transform: scale(1.15);
-    box-shadow: 0 0 0 5px rgba(255, 94, 122, 0);
-  }
-  100% {
-    transform: scale(0.9);
-    box-shadow: 0 0 0 0 rgba(255, 94, 122, 0);
-  }
 }
 
 .live-pulse-bars {
@@ -3711,21 +3811,9 @@ const handleDownloadPcap = async (row: SimInstance) => {
   }
 }
 
-.download-pulse-btn {
-  position: relative;
-  animation: button-breath 2s infinite ease-in-out;
-  border-color: var(--vdl-primary) !important;
-}
-
-@keyframes button-breath {
-  0% {
-    box-shadow: 0 0 0 0 rgba(0, 200, 255, 0.4);
-  }
-  50% {
-    box-shadow: 0 0 10px 3px rgba(0, 200, 255, 0.15);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(0, 200, 255, 0);
+@media (prefers-reduced-motion: reduce) {
+  .live-pulse-bars > * {
+    animation: none;
   }
 }
 </style>

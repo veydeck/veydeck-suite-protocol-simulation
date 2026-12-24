@@ -378,6 +378,16 @@ const zh: typeof en = {
     },
   },
   common: {
+    refresh: "刷新",
+    retry: "重试",
+    close: "关闭",
+    selectAll: "选择所有实例",
+    selectInstance: "选择实例 {name}",
+    packageFailed: "无法读取规则库信息",
+    noMatches: "未找到匹配的规则",
+    noRules: "暂无规则",
+    stale: "刷新失败，显示上次结果",
+
     actions: "操作",
     create: "创建",
     delete: "删除",

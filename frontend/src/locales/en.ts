@@ -398,6 +398,16 @@ const en = {
     },
   },
   common: {
+    refresh: "Refresh",
+    retry: "Retry",
+    close: "Close",
+    selectAll: "Select all instances",
+    selectInstance: "Select instance {name}",
+    packageFailed: "Could not load rule library information",
+    noMatches: "No matching rules",
+    noRules: "No rules available",
+    stale: "Refresh failed. Showing previous results.",
+
     actions: "Actions",
     create: "Create",
     delete: "Delete",

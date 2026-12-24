@@ -24,3 +24,11 @@ select,
 textarea {
   font: inherit;
 }
+
+/* 独立窗口的本地通知避开顶部的刷新和重试入口。 */
+body:has([data-page="simulation-dashboard"]) .vl-toast-container {
+  top: auto;
+  bottom: var(--vdl-space-4);
+  left: var(--vdl-space-4);
+  right: auto;
+}

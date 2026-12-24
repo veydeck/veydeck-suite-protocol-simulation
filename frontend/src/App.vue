@@ -1,20 +1,24 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from "vue";
-import { VeyGlassProvider } from "@veydeck/vue";
+import { onUnmounted, watchEffect } from "vue";
+import { useI18n } from "vue-i18n";
+import { VeyLocaleProvider, VeyToast } from "@veydeck/vue";
+import { localToasts, closeToast, clearToasts } from "./stores/notification";
 import SimulationView from "./apps/views/SimulationView.vue";
-import { suiteBridge } from "./suite-bridge";
 
-/** 主控下发的材质偏好；独立运行及旧载荷默认开启。 */
-const glassEnabled = ref(suiteBridge.getThemeSnapshot().glassEnabled);
-const unsubscribeTheme = suiteBridge.subscribeTheme((theme) => {
-  glassEnabled.value = theme.glassEnabled;
+const { locale, t } = useI18n();
+watchEffect(() => {
+  document.title = "Veydeck " + t("app.simulation.appName");
 });
-
-onBeforeUnmount(unsubscribeTheme);
+onUnmounted(clearToasts);
 </script>
 
 <template>
-  <VeyGlassProvider :glass="glassEnabled">
+  <VeyLocaleProvider :locale="locale === 'en' ? 'en-US' : 'zh-CN'">
     <SimulationView />
-  </VeyGlassProvider>
+    <VeyToast
+      :toasts="localToasts"
+      :close-label="t('common.close')"
+      @close="closeToast"
+    />
+  </VeyLocaleProvider>
 </template>

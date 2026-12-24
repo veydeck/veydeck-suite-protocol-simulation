@@ -50,7 +50,7 @@ const { t } = useI18n();
   overflow: hidden;
   border: 1px solid var(--vdl-border-subtle);
   border-radius: var(--vdl-radius-md);
-  background-color: #ffffff;
+  background-color: var(--vdl-bg-base);
 }
 
 .html-preview-frame {

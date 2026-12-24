@@ -8,7 +8,7 @@ import en from "./locales/en";
 import { suiteBridge } from "./suite-bridge";
 import "./styles.css";
 
-const initialLocale = document.documentElement.lang?.startsWith("en")
+const initialLocale = suiteBridge.getLocaleSnapshot().locale.startsWith("en")
   ? "en"
   : "zh";
 const i18n = createI18n({

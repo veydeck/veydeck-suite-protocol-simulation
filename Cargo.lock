@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-simulation"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2354,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-simulation-common"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-simulation-engine"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -3964,9 +3964,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veydeck-suite-runtime-sdk"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "678c141326e63cc138de74228a0d234f79d1e568bfce4226e64d4012b9014f5d"
+checksum = "40d47640f108cda399d7966aabbc93248fcd1a3d18780321780914228069f194"
 dependencies = [
  "reqwest",
  "semver",

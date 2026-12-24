@@ -258,7 +258,7 @@ mod tests {
     use veydeck_suite_runtime::{RuntimeDescriptor, RuntimeEndpoint};
 
     #[test]
-    fn runtime_descriptor_supports_unix_and_https_endpoints() {
+    fn runtime_descriptor_only_supports_unix() {
         let unix = serde_json::from_str::<RuntimeDescriptor>(
             r#"{
                 "schemaVersion": 1,
@@ -285,7 +285,7 @@ mod tests {
                 "instanceId": "instance-1",
                 "endpoint": {
                     "kind": "https",
-                    "baseUrl": "https://host.docker.internal:7311",
+                    "baseUrl": "https://invalid.example",
                     "caPath": "/run/veydeck-agent/agent-ca.crt",
                     "clientCertPath": "/run/veydeck-agent/agent-client.crt",
                     "clientKeyPath": "/run/veydeck-agent/agent-client.key"
@@ -293,8 +293,7 @@ mod tests {
                 "credential": {"tokenPath": "/run/veydeck-agent/access-token"},
                 "capabilities": ["captures.manage"]
             }"#,
-        )
-        .unwrap();
-        assert!(matches!(https.endpoint, RuntimeEndpoint::Https { .. }));
+        );
+        assert!(https.is_err());
     }
 }

@@ -12,14 +12,14 @@ importers:
         specifier: 0.1.0
         version: 0.1.0
       '@veydeck/suite-sdk':
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.2.0-beta.1
+        version: 0.2.0-beta.1
       '@veydeck/tokens':
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.2.0-beta.1
+        version: 0.2.0-beta.1
       '@veydeck/vue':
-        specifier: 0.1.0
-        version: 0.1.0(vue@3.5.39(typescript@6.0.3))
+        specifier: 0.2.0-beta.1
+        version: 0.2.0-beta.1(vue@3.5.39(typescript@6.0.3))
       '@vitejs/plugin-vue':
         specifier: ^6.0.6
         version: 6.0.7(vite@8.0.9(jiti@2.7.0))(vue@3.5.39(typescript@6.0.3))
@@ -36,6 +36,9 @@ importers:
         specifier: 11.3.2
         version: 11.3.2(vue@3.5.39(typescript@6.0.3))
     devDependencies:
+      '@playwright/test':
+        specifier: 1.61.1
+        version: 1.61.1
       '@vue/eslint-config-prettier':
         specifier: ^10.2.0
         version: 10.2.0(eslint@10.6.0(jiti@2.7.0))(prettier@3.8.3)
@@ -182,6 +185,11 @@ packages:
   '@pkgr/core@0.3.6':
     resolution: {integrity: sha512-SEeaJLb3qBNF/OaXnaR1NmmBbFYk1zC0ZH/52fATcRPLFg/p791YrcyFFy44Bo9sLaGuSuLp5Q6axbb/O+v/RA==}
     engines: {node: ^14.18.0 || >=16.0.0}
+
+  '@playwright/test@1.61.1':
+    resolution: {integrity: sha512-8nKv6+0RJSL9FE4jYOEGXnPeM/Hg12qZpmqzZjRh3qM0Y7c3z1mrOTfFLids72RDQYVh9WpLEfR5WdpNX4fkig==}
+    engines: {node: '>=18'}
+    hasBin: true
 
   '@rolldown/binding-android-arm64@1.0.0-rc.16':
     resolution: {integrity: sha512-rhY3k7Bsae9qQfOtph2Pm2jZEA+s8Gmjoz4hhmx70K9iMQ/ddeae+xhRQcM5IuVx5ry1+bGfkvMn7D6MJggVSA==}
@@ -361,14 +369,14 @@ packages:
   '@veydeck/locale@0.1.0':
     resolution: {integrity: sha512-OLHcDuRDJzjsgUv8hXlxnrk07AXHLombbJXMxl1XEu8w5TCSCptHJGX3WQ6OjVa+aN4cd+tY8fv8w2VHadES+w==}
 
-  '@veydeck/suite-sdk@0.1.0':
-    resolution: {integrity: sha512-krCDtC0TLDMOTN9YjkCz79Ukbhnqi6CwXNcRmXPGsuX0AOjONVFYLg+zDg3Cfm9eruljFUnhiTRqEOYwZv5HhQ==}
+  '@veydeck/suite-sdk@0.2.0-beta.1':
+    resolution: {integrity: sha512-weGG9bxr92qHrDv1lGWTeNmk88Cd5coLg9dipKE6wQ5NKMWKzm2RMAHCj8qa3WqD99+dI5ecBzd2D8CD7s7hww==}
 
-  '@veydeck/tokens@0.1.0':
-    resolution: {integrity: sha512-v4+xkgRVe6taFZkPpKfla2haZ57pKpB3GB+s0BGk6FYr65hFC0FmoCFBg5hwlrsi0RKtBrFjKaSK0Mxd+dRing==}
+  '@veydeck/tokens@0.2.0-beta.1':
+    resolution: {integrity: sha512-riPc5Eje5n694rXK9OTtaoyQeNnaOMamfl/NVg5nwaKsm7yNTpssrZHsHmjE6Gq2nB0TGMygJ5HUvAotLdXkBw==}
 
-  '@veydeck/vue@0.1.0':
-    resolution: {integrity: sha512-2aVUIPKv/UntGcfaomph5Lscn/rRBEyYExEauKRFeVrwVMYiSfY+DXvTE8N176VeAbl64TdJRmkQ6zRhoVWoZw==}
+  '@veydeck/vue@0.2.0-beta.1':
+    resolution: {integrity: sha512-el2inC3G7/3WBvO2x1139VfQvphe7YGyrU85hTOa1jWiwAomDkULhslMLRB/eltmWL6sD+Ti4+k7jPpobfLzoQ==}
     peerDependencies:
       vue: ^3.0.0
 
@@ -638,6 +646,11 @@ packages:
   flatted@3.4.2:
     resolution: {integrity: sha512-PjDse7RzhcPkIJwy5t7KPWQSZ9cAbzQXcafsetQoD7sOJRQlGikNbx7yZp2OotDnJyrDcbyRq3Ttb18iYOqkxA==}
 
+  fsevents@2.3.2:
+    resolution: {integrity: sha512-xiqMQR4xAeHTuB9uWm+fFRcIOgKBMiOBP+eXiyT7jsgVCq1bkVygt00oASowB7EdtpOHaaPgKt812P9ab+DDKA==}
+    engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
+    os: [darwin]
+
   fsevents@2.3.3:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
@@ -866,6 +879,16 @@ packages:
   pidtree@0.6.1:
     resolution: {integrity: sha512-e0F9AOF1JMrCfBsyJOwU9lNvQ0WtXTq0j/4jk0BQ5JSI9VAybPXmDpPRw/2FQ3e5d3ZFN1mLh7jW99m/jjaptw==}
     engines: {node: '>=0.10'}
+    hasBin: true
+
+  playwright-core@1.61.1:
+    resolution: {integrity: sha512-h7Qlt6m4REp25qvIdvbDtVmD4LqVXfpRxhORv9L0jzETM05p4fuPJ3dKyuSXQxDSbXnmS79HAgi9589lGSpLkg==}
+    engines: {node: '>=18'}
+    hasBin: true
+
+  playwright@1.61.1:
+    resolution: {integrity: sha512-DWnY5o3YbLWK4GovuAVwpqL+1VwGNdUGrRr++8j8PtQQzvAVZUIMjKQ90fY689sEJZJBbZVw1rXaOKSTitkzPQ==}
+    engines: {node: '>=18'}
     hasBin: true
 
   postcss-selector-parser@7.1.4:
@@ -1190,6 +1213,10 @@ snapshots:
 
   '@pkgr/core@0.3.6': {}
 
+  '@playwright/test@1.61.1':
+    dependencies:
+      playwright: 1.61.1
+
   '@rolldown/binding-android-arm64@1.0.0-rc.16':
     optional: true
 
@@ -1349,15 +1376,15 @@ snapshots:
 
   '@veydeck/locale@0.1.0': {}
 
-  '@veydeck/suite-sdk@0.1.0': {}
+  '@veydeck/suite-sdk@0.2.0-beta.1': {}
 
-  '@veydeck/tokens@0.1.0': {}
+  '@veydeck/tokens@0.2.0-beta.1': {}
 
-  '@veydeck/vue@0.1.0(vue@3.5.39(typescript@6.0.3))':
+  '@veydeck/vue@0.2.0-beta.1(vue@3.5.39(typescript@6.0.3))':
     dependencies:
       '@veydeck/icons': 0.1.0
       '@veydeck/locale': 0.1.0
-      '@veydeck/tokens': 0.1.0
+      '@veydeck/tokens': 0.2.0-beta.1
       vue: 3.5.39(typescript@6.0.3)
 
   '@vitejs/plugin-vue@6.0.7(vite@8.0.9(jiti@2.7.0))(vue@3.5.39(typescript@6.0.3))':
@@ -1655,6 +1682,9 @@ snapshots:
 
   flatted@3.4.2: {}
 
+  fsevents@2.3.2:
+    optional: true
+
   fsevents@2.3.3:
     optional: true
 
@@ -1828,6 +1858,14 @@ snapshots:
   picomatch@4.0.5: {}
 
   pidtree@0.6.1: {}
+
+  playwright-core@1.61.1: {}
+
+  playwright@1.61.1:
+    dependencies:
+      playwright-core: 1.61.1
+    optionalDependencies:
+      fsevents: 2.3.2
 
   postcss-selector-parser@7.1.4:
     dependencies:

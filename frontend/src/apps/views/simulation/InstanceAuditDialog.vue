@@ -18,6 +18,7 @@ import {
   type SimInstance,
   type SimLog,
 } from "@/api/modules/simulation";
+import { useNotificationStore } from "@/stores/notification";
 import { formatDateTime } from "@/utils/time";
 
 const props = defineProps<{
@@ -35,7 +36,9 @@ const records = ref<SimLog[]>([]);
 const page = ref(1);
 const total = ref(0);
 const loading = ref(false);
-const errorMessage = ref("");
+const notificationStore = useNotificationStore();
+const loaded = ref(false),
+  failed = ref(false);
 const autoRefresh = ref(false);
 const selectedAuthentication = ref<Record<string, unknown> | null>(null);
 const authenticationPanel = ref<HTMLElement | null>(null);
@@ -222,40 +225,37 @@ const eventTypeTag = (type: string) => {
   return "success";
 };
 
-/** 加载当前实例的一页诱捕审计，使用版本号隔离切换实例后的迟到响应。 */
-const loadAuditLogs = async (silent = false) => {
+/** 成功后才切换页码和数据，静默轮询期间保留表格与焦点。 */
+async function loadAuditLogs(silent = false, requestedPage = page.value) {
   const instanceId = props.instance?.instanceId;
   if (!props.visible || !instanceId) return;
   const version = ++requestVersion;
-  if (!silent) loading.value = true;
-  errorMessage.value = "";
+  loading.value = true;
+  let message = t("app.simulation.auditDialog.loadFailed");
   try {
     const response = await simulationApi.listInstanceAuditLogs(instanceId, {
-      page: page.value,
+      page: requestedPage,
       pageSize,
     });
     if (version !== requestVersion) return;
     if (!response.success || !response.data) {
-      errorMessage.value =
-        response.message === "simulation instance not found"
-          ? t("app.simulation.auditDialog.instanceUnavailable")
-          : response.message || t("app.simulation.auditDialog.loadFailed");
-      records.value = [];
-      total.value = 0;
-      return;
+      if (response.message === "simulation instance not found")
+        message = t("app.simulation.auditDialog.instanceUnavailable");
+      throw new Error();
     }
     records.value = response.data.records;
     total.value = response.data.total;
+    page.value = requestedPage;
+    loaded.value = true;
+    failed.value = false;
   } catch {
-    if (version === requestVersion) {
-      errorMessage.value = t("app.simulation.auditDialog.loadFailed");
-      records.value = [];
-      total.value = 0;
-    }
+    if (version !== requestVersion) return;
+    if (!silent || !failed.value) notificationStore.error(message);
+    failed.value = true;
   } finally {
-    if (version === requestVersion && !silent) loading.value = false;
+    if (version === requestVersion) loading.value = false;
   }
-};
+}
 
 const stopRefreshTimer = () => {
   if (refreshTimer) {
@@ -281,23 +281,16 @@ watch(
     closeAuthentication();
     records.value = [];
     total.value = 0;
-    errorMessage.value = "";
+    loaded.value = false;
+    failed.value = false;
     loading.value = false;
     stopRefreshTimer();
     if (!visible) return;
-    if (page.value !== 1) {
-      page.value = 1;
-    } else {
-      void loadAuditLogs();
-    }
+    page.value = 1;
+    void loadAuditLogs();
     syncRefreshTimer();
   },
 );
-
-watch(page, () => {
-  closeAuthentication();
-  if (props.visible) void loadAuditLogs();
-});
 
 watch(autoRefresh, syncRefreshTimer);
 
@@ -352,10 +345,11 @@ onUnmounted(() => {
         <VeyButton
           type="secondary"
           size="small"
+          data-ui="refresh-audit"
           :disabled="loading"
           @click="loadAuditLogs()"
         >
-          {{ t("app.simulation.logs.refresh") }}
+          {{ t(failed ? "common.retry" : "app.simulation.logs.refresh") }}
         </VeyButton>
       </div>
 
@@ -379,7 +373,6 @@ onUnmounted(() => {
           <VeyDescriptions
             :items="authenticationItems"
             :column="1"
-            :glass="false"
             border
             data-ui="authentication-fields"
           >
@@ -392,7 +385,6 @@ onUnmounted(() => {
                       ? 'danger'
                       : 'info'
                 "
-                :glass="false"
                 size="small"
                 >{{ authenticationOutcome }}</VeyTag
               >
@@ -407,7 +399,6 @@ onUnmounted(() => {
               v-if="materialItems.length"
               :items="materialItems"
               :column="1"
-              :glass="false"
               border
             >
               <template #materialValue="{ item }">
@@ -429,12 +420,9 @@ onUnmounted(() => {
         v-show="!selectedAuthentication"
         class="audit-table-region"
         data-slot="body"
+        :aria-busy="loading"
       >
-        <div v-if="errorMessage" class="audit-error" role="alert">
-          {{ errorMessage }}
-        </div>
         <VeyTable
-          v-else
           :data="records"
           :columns="columns"
           border
@@ -473,10 +461,22 @@ onUnmounted(() => {
             </VeyTooltip>
           </template>
           <template #empty>
-            <div class="audit-empty">{{ t("app.simulation.logs.empty") }}</div>
+            <div class="audit-empty">
+              <span v-if="loaded"> {{ t("app.simulation.logs.empty") }}</span>
+              <VeyButton
+                v-else-if="failed && !loading"
+                data-ui="retry-audit"
+                @click="loadAuditLogs()"
+                >{{ t("common.retry") }}</VeyButton
+              >
+            </div>
           </template>
         </VeyTable>
-        <VeyLoading :loading="loading" cover data-ui="instance-audit-loading" />
+        <VeyLoading
+          :loading="loading && !loaded"
+          cover
+          data-ui="instance-audit-loading"
+        />
       </div>
 
       <div
@@ -484,11 +484,16 @@ onUnmounted(() => {
         class="audit-footer"
         data-slot="footer"
       >
-        <span>{{ t("app.simulation.auditDialog.total", { total }) }}</span>
+        <span v-if="loaded">{{
+          failed
+            ? t("common.stale")
+            : t("app.simulation.auditDialog.total", { total })
+        }}</span>
         <VeyPagination
+          v-if="loaded"
           :current-page="page"
           :total-pages="totalPages"
-          @page-change="(value) => (page = value)"
+          @page-change="(value) => loadAuditLogs(false, value)"
         />
       </div>
     </div>
@@ -644,17 +649,9 @@ onUnmounted(() => {
   min-height: 0;
 }
 
-.audit-error,
 .audit-empty {
   padding: var(--vdl-space-6) var(--vdl-space-4);
   text-align: center;
-}
-
-.audit-error {
-  display: grid;
-  flex: 1;
-  place-items: center;
-  color: var(--vdl-danger);
 }
 
 .audit-empty {
