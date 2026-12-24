@@ -1,4 +1,4 @@
-FROM rust:1.95.0-trixie AS rust-builder
+FROM rust:1.100.1-trixie AS rust-builder
 
 WORKDIR /src
 
