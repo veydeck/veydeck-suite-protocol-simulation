@@ -1,11 +1,16 @@
 FROM rust:1.100.1-trixie AS rust-builder
 
 WORKDIR /src
+ARG TARGETARCH
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release -p protocol-simulation-engine
+# 两个镜像共享下载缓存，同架构串行复用编译目录，产物需在挂载结束前复制出来。
+RUN --mount=type=cache,id=veydeck-protocol-simulation-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=veydeck-protocol-simulation-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p protocol-simulation-engine \
+    && install -D -m 0755 target/release/protocol-simulation-engine /out/protocol-simulation-engine
 
 FROM debian:trixie-slim
 
@@ -15,7 +20,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=rust-builder /src/target/release/protocol-simulation-engine /usr/local/bin/protocol-simulation-engine
+COPY --from=rust-builder /out/protocol-simulation-engine /usr/local/bin/protocol-simulation-engine
 
 ENV VEYDECK_SIM_PORT=8081
 
