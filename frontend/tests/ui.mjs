@@ -72,6 +72,7 @@ async function check(browser, locale, colorScheme, width, height) {
         Object.assign(row, {
           pcapStatus: "ready",
           pcapStartTime: null,
+          pcapArtifactId: "018f9fe4-ffac-765d-bc45-d019fffd4e4e",
           pcapFilePath: "pcap_demo.pcap",
         });
       } else if (request.method() === "DELETE") {
@@ -111,6 +112,14 @@ async function check(browser, locale, colorScheme, width, height) {
     )
       return route.abort();
     const uri = url.pathname;
+    if (uri === "/desktop")
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<script>
+          window.messages=[];
+          window.addEventListener("message",({data})=>messages.push(data));
+          </script><iframe src="/" style="width:96vw;height:96vh"></iframe>`,
+      });
     if (uri === "/" || uri.startsWith("/assets/"))
       return route.fulfill({
         path: path.join(
@@ -223,6 +232,7 @@ async function check(browser, locale, colorScheme, width, height) {
   await ui("retry-list").click();
   await expect(ui("rule-package-upload")).toBeEnabled();
   await checkHttpHeaders(page, ui, rules, en);
+  await checkAnalysis(page, row, en);
   assert.deepEqual(errors, []);
   await page.close();
 }
@@ -247,6 +257,7 @@ async function checkCapture(page, ui, row, requests, en) {
   await expect(ui("stop-forensic")).toContainText("06:");
   await ui("stop-forensic").click();
   await expect(ui("download-pcap")).toBeVisible();
+  await expect(ui("open-capture-analysis")).toHaveCount(0);
   const pending = page.waitForEvent("download");
   await ui("download-pcap").click();
   const download = await pending;
@@ -449,3 +460,60 @@ async function checkHttpHeaders(page, ui, rules, en) {
   console.error(error);
   process.exitCode = 1;
 });
+
+/** 在同源宿主中验证成品关联、任务状态与安装变化。 */
+async function checkAnalysis(page, row, en) {
+  await page.goto("https://suite.invalid/desktop");
+  const frame = page.frameLocator("iframe");
+  const action = frame.locator('[data-ui="open-capture-analysis"]');
+  const download = frame.locator('[data-ui="download-pcap"]');
+  const remove = frame.locator('[data-ui="delete-forensic"]');
+  const id = row.pcapArtifactId;
+  const send = (type, payload) =>
+    page.evaluate(
+      ([type, payload]) =>
+        window.frames[0].postMessage(
+          { source: "veydeck-host", protocolVersion: 1, type, payload },
+          location.origin,
+        ),
+      [type, payload],
+    );
+  const state = (status, artifacts = []) =>
+    send("host:captures:state", { status, artifacts });
+  await expect(remove).toBeVisible();
+  await page.waitForFunction(
+    (id) =>
+      window.messages.some(
+        (m) =>
+          m.type === "suite:captures:lookup" &&
+          m.payload.artifacts.includes(id),
+      ),
+    id,
+    { timeout: 4000 },
+  );
+  await state("missing");
+  await expect(action).toHaveCount(0);
+  await expect(download).toHaveText(en ? "Download" : "下载");
+  await state("disabled");
+  await expect(action).toBeDisabled();
+  await state("ready");
+  await expect(action).toHaveText(en ? "Analyze" : "流量解析");
+  await expect(download).toHaveText(en ? "Download" : "下载");
+  await action.click();
+  await page.waitForFunction(
+    (id) =>
+      window.messages.some(
+        (m) => m.type === "suite:captures:open" && m.payload.artifactId === id,
+      ),
+    id,
+    { timeout: 4000 },
+  );
+  await send("host:captures:progress", { [id]: 45 });
+  await expect(action).toContainText("45%");
+  await expect(remove).toBeDisabled();
+  await send("host:captures:progress", {});
+  await state("ready", [id]);
+  await expect(action).toHaveText(en ? "View analysis" : "查看解析");
+  await expect(download).toHaveText(en ? "Download" : "下载");
+  await expect(remove).toBeEnabled();
+}

@@ -25,6 +25,9 @@ struct InstanceRow {
     pcap_size_limited: bool,
     pcap_capture_id: Option<String>,
     pcap_file_path: Option<String>,
+    pcap_artifact_id: Option<String>,
+    pcap_file_size: Option<i64>,
+    pcap_completed_at: Option<i64>,
     created_at: String,
     updated_at: String,
 }
@@ -270,6 +273,25 @@ pub async fn init(db: &SqlitePool) -> anyhow::Result<()> {
         .await?;
     }
 
+    for (field, kind) in [
+        ("pcap_artifact_id", "TEXT"),
+        ("pcap_file_size", "INTEGER"),
+        ("pcap_completed_at", "INTEGER"),
+        ("pcap_import_task", "TEXT"),
+        ("pcap_import_until", "INTEGER"),
+    ] {
+        if !columns.iter().any(|name| name == field) {
+            sqlx::query(&format!("ALTER TABLE instances ADD COLUMN {field} {kind}"))
+                .execute(db)
+                .await?;
+        }
+    }
+    // 规则级联删除也不能绕过正在执行的成品导入。
+    sqlx::query("CREATE TRIGGER IF NOT EXISTS protect_import BEFORE DELETE ON instances WHEN OLD.pcap_import_until>unixepoch() BEGIN SELECT RAISE(ABORT,'capture import in progress'); END").execute(db).await?;
+    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS pcap_artifact ON instances(pcap_artifact_id)")
+        .execute(db)
+        .await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS instance_endpoints (
@@ -503,7 +525,7 @@ pub async fn list_instances(db: &SqlitePool) -> anyhow::Result<Vec<Instance>> {
     let rows = sqlx::query_as::<_, InstanceRow>(
         r#"
         SELECT id, rule_id, rule_name, protocol, callback_token, status, workload_id,
-               error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path, pcap_duration_seconds, pcap_size_limited,
+               error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path, pcap_artifact_id, pcap_file_size, pcap_completed_at, pcap_duration_seconds, pcap_size_limited,
                created_at, updated_at
           FROM instances
          ORDER BY created_at DESC
@@ -617,7 +639,7 @@ pub async fn get_instance(db: &SqlitePool, id: &str) -> anyhow::Result<Option<In
     let row = sqlx::query_as::<_, InstanceRow>(
         r#"
         SELECT id, rule_id, rule_name, protocol, callback_token, status, workload_id,
-               error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path, pcap_duration_seconds, pcap_size_limited,
+               error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path, pcap_artifact_id, pcap_file_size, pcap_completed_at, pcap_duration_seconds, pcap_size_limited,
                created_at, updated_at
           FROM instances
          WHERE id = ?1
@@ -662,6 +684,9 @@ async fn hydrate_instance(db: &SqlitePool, row: InstanceRow) -> anyhow::Result<I
         pcap_size_limited: row.pcap_size_limited,
         pcap_capture_id: row.pcap_capture_id,
         pcap_file_path: row.pcap_file_path,
+        pcap_artifact_id: row.pcap_artifact_id,
+        pcap_file_size: row.pcap_file_size,
+        pcap_completed_at: row.pcap_completed_at,
         created_at: row.created_at,
         updated_at: row.updated_at,
     })
@@ -712,6 +737,8 @@ pub enum PcapState<'a> {
         capture_id: &'a str,
     },
     Ready {
+        artifact: &'a str,
+        size: i64,
         file_name: &'a str,
         duration_seconds: i64,
         size_limited: bool,
@@ -724,6 +751,10 @@ pub async fn update_pcap_state(
     id: &str,
     state: PcapState<'_>,
 ) -> anyhow::Result<Option<Instance>> {
+    let (artifact, size) = match &state {
+        PcapState::Ready { artifact, size, .. } => (Some(*artifact), Some(*size)),
+        _ => (None, None),
+    };
     let (status, start, capture, file, duration, limited) = match state {
         PcapState::Idle => (
             "idle",
@@ -749,6 +780,7 @@ pub async fn update_pcap_state(
             file_name,
             duration_seconds,
             size_limited,
+            ..
         } => (
             "ready",
             None,
@@ -767,6 +799,9 @@ pub async fn update_pcap_state(
                pcap_file_path = ?5,
                pcap_duration_seconds = ?6,
                pcap_size_limited = ?7,
+               pcap_artifact_id = ?8, pcap_file_size = ?9,
+               pcap_completed_at = CASE WHEN ?8 IS NOT NULL THEN unixepoch() END,
+               pcap_import_task = NULL, pcap_import_until = NULL,
                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?1
         "#,
@@ -778,6 +813,8 @@ pub async fn update_pcap_state(
     .bind(file)
     .bind(duration)
     .bind(limited)
+    .bind(artifact)
+    .bind(size)
     .execute(db)
     .await
     .context("failed to update pcap state")?;
@@ -979,6 +1016,9 @@ mod tests {
             pcap_size_limited: false,
             pcap_capture_id: None,
             pcap_file_path: None,
+            pcap_artifact_id: None,
+            pcap_file_size: None,
+            pcap_completed_at: None,
             created_at: "2026-07-13T00:00:00Z".to_string(),
             updated_at: "2026-07-13T00:00:00Z".to_string(),
         }
@@ -1039,6 +1079,8 @@ mod tests {
             "first",
             PcapState::Ready {
                 file_name: "pcap_first.pcap",
+                artifact: "old",
+                size: 44,
                 duration_seconds: 1800,
                 size_limited: true,
             },

@@ -4,7 +4,7 @@ import {
 } from "@veydeck/suite-sdk";
 
 export const suiteBridge = createSuiteBridge({
-  capabilities: ["theme", "locale", "window", "notification"],
+  capabilities: ["theme", "locale", "window", "notification", "file"],
   supportedLocales: ["zh-CN", "en-US"],
   defaultLocale: "zh-CN",
 });

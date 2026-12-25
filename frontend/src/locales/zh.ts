@@ -377,6 +377,11 @@ const zh: typeof en = {
         },
       },
       forensic: {
+        analyze: "流量解析",
+        viewAnalysis: "查看解析",
+        importing: "导入中 {progress}%",
+        disabled: "流量解析套件已停用",
+        unavailable: "流量解析暂不可用，请检查套件运行状态",
         duration: "{name} 抓包时长",
         seconds: "{count} 秒",
         minutes: "{count} 分钟",
@@ -384,7 +389,7 @@ const zh: typeof en = {
         limitHint: "单次抓包最多 512 MiB，达到上限时自动停止。",
         startBtn: "开启取证",
         stopBtn: "停止取证",
-        downloadBtn: "下载 PCAP",
+        downloadBtn: "下载",
         deleteTip:
           "确定删除此实例的 PCAP 文件吗？删除后无法恢复，已下载的副本不受影响。",
         deleteTitle: "删除 PCAP 文件",

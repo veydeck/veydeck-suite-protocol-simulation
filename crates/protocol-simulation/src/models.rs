@@ -52,6 +52,9 @@ pub struct Instance {
     pub pcap_size_limited: bool,
     pub pcap_capture_id: Option<String>,
     pub pcap_file_path: Option<String>,
+    pub pcap_artifact_id: Option<String>,
+    pub pcap_file_size: Option<i64>,
+    pub pcap_completed_at: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
 }

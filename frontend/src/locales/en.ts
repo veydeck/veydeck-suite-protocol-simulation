@@ -399,6 +399,11 @@ const en = {
         },
       },
       forensic: {
+        analyze: "Analyze",
+        viewAnalysis: "View analysis",
+        importing: "Importing {progress}%",
+        disabled: "Traffic Analysis is disabled",
+        unavailable: "Traffic Analysis is unavailable. Check its status.",
         duration: "Capture duration for {name}",
         seconds: "{count} sec",
         minutes: "{count} min",
@@ -406,7 +411,7 @@ const en = {
         limitHint: "Capture stops automatically at 512 MiB.",
         startBtn: "Start",
         stopBtn: "Stop",
-        downloadBtn: "Download PCAP",
+        downloadBtn: "Download",
         deleteTip:
           "Delete this instance’s PCAP file? This cannot be undone. Downloaded copies are unaffected.",
         deleteTitle: "Delete PCAP file",

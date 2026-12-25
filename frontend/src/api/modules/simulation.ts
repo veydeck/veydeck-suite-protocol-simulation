@@ -127,6 +127,9 @@ export interface SimInstance {
   pcapStartTime?: number;
   pcapDurationSeconds: number;
   pcapSizeLimited: boolean;
+  pcapArtifactId?: string;
+  pcapFileSize?: number;
+  pcapCompletedAt?: number;
   pcapFilePath?: string;
   createdAt: string;
   updatedAt: string;
@@ -215,6 +218,9 @@ type SuiteInstance = {
   pcapStartTime?: number | null;
   pcapDurationSeconds: number;
   pcapSizeLimited: boolean;
+  pcapArtifactId?: string;
+  pcapFileSize?: number;
+  pcapCompletedAt?: number;
   pcapFilePath?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -349,6 +355,9 @@ function mapInstance(instance: SuiteInstance): SimInstance {
     pcapStartTime: instance.pcapStartTime ?? undefined,
     pcapDurationSeconds: instance.pcapDurationSeconds,
     pcapSizeLimited: instance.pcapSizeLimited,
+    pcapArtifactId: instance.pcapArtifactId ?? undefined,
+    pcapFileSize: instance.pcapFileSize ?? undefined,
+    pcapCompletedAt: instance.pcapCompletedAt ?? undefined,
     pcapFilePath: instance.pcapFilePath ?? undefined,
     createdAt: instance.createdAt,
     updatedAt: instance.updatedAt,

@@ -60,6 +60,120 @@ struct ApiError {
     cause: Option<anyhow::Error>,
 }
 
+/// 与删除、卸载共用实例锁。租约到期后即使 Agent 异常退出也不会永久阻止清理。
+async fn ensure_not_importing(state: &AppState, id: &str) -> ApiResult<()> {
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM instances WHERE id=? AND pcap_import_until>unixepoch())",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(anyhow::Error::from)?;
+    if busy {
+        return Err(ApiError::conflict("Capture import in progress"));
+    }
+    Ok(())
+}
+
+/// 只有 Agent 的受信入口能注入任务头。读取前再次核对成品和租约，拒绝旧实例的迟到请求。
+async fn artifact_access(
+    State(state): State<Arc<AppState>>,
+    Path(artifact): Path<String>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let task = headers
+        .get("x-veydeck-import-task")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| ApiError::not_found("Unknown capture"))?
+        .to_string();
+    let missing = || ApiError::not_found("Capture unavailable");
+    let id: String = sqlx::query_scalar(
+        "SELECT id FROM instances WHERE pcap_artifact_id=? AND pcap_status='ready'",
+    )
+    .bind(&artifact)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(anyhow::Error::from)?
+    .ok_or_else(missing)?;
+    let _guard = state.instance_lifecycle_locks.lock(&id).await;
+    if method == axum::http::Method::DELETE {
+        sqlx::query(
+            "UPDATE instances SET pcap_import_task=NULL,pcap_import_until=NULL
+             WHERE pcap_artifact_id=? AND pcap_import_task=?",
+        )
+        .bind(&artifact)
+        .bind(&task)
+        .execute(&state.db)
+        .await
+        .map_err(anyhow::Error::from)?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let row = db::get_instance(&state.db, &id)
+        .await?
+        .filter(|row| {
+            row.pcap_artifact_id.as_ref() == Some(&artifact) && row.pcap_status == "ready"
+        })
+        .ok_or_else(missing)?;
+    let path = pcap::capture_file_path(
+        &state.config.data_dir,
+        row.pcap_file_path.as_deref().ok_or_else(missing)?,
+    )?;
+    let file = tokio::fs::File::open(path).await.map_err(|_| missing())?;
+    let size = file.metadata().await.map_err(|_| missing())?.len();
+    if Some(size as i64) != row.pcap_file_size {
+        return Err(missing());
+    }
+    if method == axum::http::Method::POST {
+        let claimed = sqlx::query(
+            "UPDATE instances SET pcap_import_task=?,pcap_import_until=unixepoch()+90
+             WHERE pcap_artifact_id=? AND (
+                pcap_import_task IS NULL OR pcap_import_task=? OR pcap_import_until<=unixepoch()
+             )",
+        )
+        .bind(&task)
+        .bind(&artifact)
+        .bind(&task)
+        .execute(&state.db)
+        .await
+        .map_err(anyhow::Error::from)?;
+        if claimed.rows_affected() != 1 {
+            return Err(ApiError::conflict("Capture import in progress"));
+        }
+        return Ok((
+            [
+                ("x-veydeck-capture-size", size.to_string()),
+                ("x-veydeck-capture-name", capture_download_name(&row)),
+            ],
+            StatusCode::OK,
+        )
+            .into_response());
+    }
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM instances
+          WHERE pcap_artifact_id=? AND pcap_import_task=? AND pcap_import_until>unixepoch())",
+    )
+    .bind(&artifact)
+    .bind(&task)
+    .fetch_one(&state.db)
+    .await
+    .map_err(anyhow::Error::from)?;
+    if !held {
+        return Err(missing());
+    }
+    Ok((
+        [
+            ("content-length", size.to_string()),
+            ("cache-control", "no-store".to_owned()),
+        ],
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+            file,
+            pcap::BUFFER_BYTES,
+        )),
+    )
+        .into_response())
+}
 /// 组装协议仿真 API、内部回调端点和前端静态资源路由。
 pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
@@ -69,6 +183,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/rules/{id}", delete(delete_rule))
         .route("/api/rule-package/current", get(get_current_rule_package))
         .route("/api/rule-package/import", post(import_rule_package))
+        .route(
+            "/api/pcap-artifacts/{artifact}",
+            post(artifact_access)
+                .get(artifact_access)
+                .delete(artifact_access),
+        )
         .route("/api/instances", get(list_instances))
         .route("/api/instances/deploy", post(deploy_instance))
         .route("/api/instances/{id}/undeploy", post(undeploy_instance))
@@ -382,6 +502,9 @@ async fn deploy_instance(
         pcap_size_limited: false,
         pcap_capture_id: None,
         pcap_file_path: None,
+        pcap_artifact_id: None,
+        pcap_file_size: None,
+        pcap_completed_at: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -593,6 +716,7 @@ async fn undeploy_instance(
 ) -> ApiResult<impl IntoResponse> {
     let operation_context = operation_context(&headers);
     let _guard = state.instance_lifecycle_locks.lock(&id).await;
+    ensure_not_importing(&state, &id).await?;
     let Some(instance) = db::get_instance(&state.db, &id).await? else {
         return Err(ApiError::not_found("instance not found"));
     };
@@ -1030,10 +1154,14 @@ async fn finalize_pcap_capture(
         .headers()
         .get("x-veydeck-pcap-size-limited")
         .is_some_and(|value| value == "true");
-    let file_name = pcap::capture_file_name(instance_id);
+    let artifact = Uuid::now_v7().to_string();
+    let file_name = pcap::capture_file_name(&artifact);
+    let size = response.content_length().unwrap_or_default() as i64;
     let next = if pcap::save_capture(&state.config.data_dir, &file_name, response).await? {
         db::PcapState::Ready {
             file_name: &file_name,
+            artifact: &artifact,
+            size,
             size_limited,
             duration_seconds: instance.pcap_duration_seconds,
         }
@@ -1056,6 +1184,7 @@ async fn delete_pcap(
 ) -> ApiResult<impl IntoResponse> {
     let operation_context = operation_context(&headers);
     let _guard = state.instance_lifecycle_locks.lock(&id).await;
+    ensure_not_importing(&state, &id).await?;
     let Some(instance) = db::get_instance(&state.db, &id).await? else {
         return Err(ApiError::not_found("instance not found"));
     };
@@ -1628,6 +1757,37 @@ mod tests {
             .execute(&state.db).await.unwrap();
     }
 
+    /// 升级只为已有成品分配一次标识，后续重启保留关联和文件名。
+    #[tokio::test]
+    async fn ready_capture_identity_survives_upgrade_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_capture_config(&dir);
+        let state = AppState::initialize(config.clone()).await.unwrap();
+        seed_capture_instance(&state).await;
+        let path = dir.path().join("pcap");
+        tokio::fs::create_dir_all(&path).await.unwrap();
+        tokio::fs::write(path.join("pcap_i1.pcap"), [0; 44])
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE instances SET pcap_status='ready',pcap_file_path='pcap_i1.pcap' WHERE id='i1'",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        drop(state);
+        let state = AppState::initialize(config.clone()).await.unwrap();
+        let ready = db::get_instance(&state.db, "i1").await.unwrap().unwrap();
+        assert_eq!(ready.pcap_file_size, Some(44));
+        let id = ready.pcap_artifact_id.unwrap();
+        assert!(Uuid::parse_str(&id).is_ok());
+        drop(state);
+        let state = AppState::initialize(config).await.unwrap();
+        let current = db::get_instance(&state.db, "i1").await.unwrap().unwrap();
+        assert_eq!(current.pcap_artifact_id, Some(id));
+        assert_eq!(current.pcap_file_path.as_deref(), Some("pcap_i1.pcap"));
+    }
+
     /// 在回环接口上分块生成、落盘并经下载路由回读满额文件。
     #[tokio::test]
     #[ignore = "需要 512 MiB 临时磁盘空间"]
@@ -1674,12 +1834,35 @@ mod tests {
             "i1",
             db::PcapState::Ready {
                 file_name: &name,
+                artifact: "019ff3b6-bb91-7f40-bee8-fb4689a0e599",
+                size: SIZE as i64,
                 size_limited: true,
                 duration_seconds: 300,
             },
         )
         .await
         .unwrap();
+        let url = format!("{base}/api/pcap-artifacts/019ff3b6-bb91-7f40-bee8-fb4689a0e599");
+        let task = Uuid::now_v7().to_string();
+        let leased = client
+            .post(&url)
+            .header("x-veydeck-import-task", &task)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(leased.headers()["x-veydeck-capture-size"], SIZE.to_string());
+        let mut source = client
+            .get(&url)
+            .header("x-veydeck-import-task", &task)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(source.content_length(), Some(SIZE));
+        let mut read = 0;
+        while let Some(chunk) = source.chunk().await.unwrap() {
+            read += chunk.len() as u64;
+        }
+        assert_eq!(read, SIZE);
         let mut download = client
             .post(format!("{base}/api/instances/i1/pcap/download"))
             .send()
@@ -1773,7 +1956,49 @@ mod tests {
         .unwrap();
         assert!(saved.pcap_size_limited);
         assert_eq!(saved.pcap_duration_seconds, 1800);
+        let artifact = saved.pcap_artifact_id.unwrap();
+        assert_eq!(saved.pcap_file_size, Some(44));
+        assert!(saved.pcap_completed_at.is_some());
         let file = dir.path().join("pcap").join(saved.pcap_file_path.unwrap());
+        // 只有持有租约的任务能够读取成品，旧任务不能释放新任务的租约。
+        use axum::http::Method;
+        let task = Uuid::now_v7().to_string();
+        let other = Uuid::now_v7().to_string();
+        let access = |method, owner: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-veydeck-import-task", owner.parse().unwrap());
+            artifact_access(
+                State(state.clone()),
+                Path(artifact.clone()),
+                method,
+                headers,
+            )
+        };
+        assert!(access(Method::GET, &task).await.is_err());
+        let acquired = access(Method::POST, &task).await.unwrap();
+        assert_eq!(acquired.headers()["x-veydeck-capture-size"], "44");
+        assert_eq!(
+            acquired.headers()["x-veydeck-capture-name"],
+            "veydeck-0-1.pcap"
+        );
+        assert!(access(Method::POST, &task).await.is_ok());
+        assert!(access(Method::POST, &other).await.is_err());
+        assert!(access(Method::GET, &other).await.is_err());
+        assert!(access(Method::DELETE, &other).await.is_ok());
+        assert!(
+            delete_pcap(State(state.clone()), HeaderMap::new(), Path("i1".into()))
+                .await
+                .is_err()
+        );
+        let body = access(Method::GET, &task).await.unwrap().into_body();
+        assert_eq!(axum::body::to_bytes(body, 44).await.unwrap().len(), 44);
+        sqlx::query("UPDATE instances SET pcap_import_until=0 WHERE id='i1'")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        assert!(access(Method::GET, &task).await.is_err());
+        assert!(access(Method::POST, &other).await.is_ok());
+        assert!(access(Method::DELETE, &other).await.is_ok());
         assert_eq!(tokio::fs::metadata(&file).await.unwrap().len(), 44);
         let download = download_pcap(State(state.clone()), HeaderMap::new(), Path("i1".into()))
             .await
@@ -1795,6 +2020,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!file.exists());
+        assert!(access(Method::POST, &task).await.is_err());
         assert_eq!(
             db::get_instance(&state.db, "i1")
                 .await

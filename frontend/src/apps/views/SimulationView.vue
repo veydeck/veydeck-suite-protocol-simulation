@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
+import { useCaptureAnalysis } from "./useCaptureAnalysis";
 import { useI18n } from "vue-i18n";
 import {
   VeyButton,
@@ -371,6 +372,8 @@ const selectedNodeId = ref("local");
 
 /** 仿真服务运行实例列表 */
 const instances = ref<SimInstance[]>([]);
+const { action: analysis, refresh: refreshAnalysis } =
+  useCaptureAnalysis(instances);
 
 /** 当前打开诱捕审计对话框的实例。 */
 const auditInstance = ref<SimInstance | null>(null);
@@ -682,6 +685,7 @@ function refreshTab() {
     if (!packageLoading.value) void loadCurrentPackage();
     if (!rulesLoading.value) void loadRules();
   } else if (!deploymentsLoading.value) {
+    refreshAnalysis();
     void loadNodeInstances();
     if (rulesFailed.value && !rulesLoading.value) void loadRules();
   }
@@ -2301,6 +2305,18 @@ const handleDownloadResponse = (event: Event) => {
                       <VeyButton
                         type="primary"
                         size="small"
+                        v-if="analysis(toInstance(row)).visible"
+                        data-ui="open-capture-analysis"
+                        :title="analysis(toInstance(row)).title"
+                        :disabled="
+                          analysis(toInstance(row)).disabled ||
+                          isTogglingPcap(row.instanceId)
+                        "
+                        @click="analysis(toInstance(row)).open()"
+                        >{{ analysis(toInstance(row)).label }}</VeyButton
+                      >
+                      <VeyButton
+                        size="small"
                         data-ui="download-pcap"
                         :disabled="isTogglingPcap(row.instanceId)"
                         @click="handleDownloadPcap(toInstance(row))"
@@ -2312,7 +2328,10 @@ const handleDownloadResponse = (event: Event) => {
                         size="small"
                         data-ui="delete-forensic"
                         :loading="isTogglingPcap(toInstance(row).instanceId)"
-                        :disabled="isTogglingPcap(row.instanceId)"
+                        :disabled="
+                          isTogglingPcap(row.instanceId) ||
+                          analysis(toInstance(row)).busy
+                        "
                         @click="handleDeletePcap(toInstance(row))"
                         :title="t('app.simulation.forensic.deleteTitle')"
                       >

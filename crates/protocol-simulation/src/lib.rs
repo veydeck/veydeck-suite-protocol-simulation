@@ -126,6 +126,33 @@ impl AppState {
             .await
             .with_context(|| format!("failed to open sqlite database {}", db_path.display()))?;
         db::init(&db).await?;
+        // 已有成品保留原路径，单次补齐稳定标识，避免重启后重复导入。
+        let existing = sqlx::query_as::<_, (String, String)>(
+            "SELECT id,pcap_file_path FROM instances
+             WHERE pcap_status='ready' AND pcap_artifact_id IS NULL AND pcap_file_path IS NOT NULL",
+        )
+        .fetch_all(&db)
+        .await?;
+        for (id, name) in existing {
+            let Ok(path) = pcap::capture_file_path(&config.data_dir, &name) else {
+                continue;
+            };
+            let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE instances SET pcap_artifact_id=?,pcap_file_size=?,pcap_completed_at=unixepoch(updated_at)
+                 WHERE id=? AND pcap_artifact_id IS NULL",
+            )
+            .bind(uuid::Uuid::now_v7().to_string())
+            .bind(metadata.len() as i64)
+            .bind(id)
+            .execute(&db)
+            .await?;
+        }
         let referenced_pcap_files = db::list_pcap_file_paths(&db).await?;
         match pcap::cleanup_orphaned_capture_files(&config.data_dir, &referenced_pcap_files).await {
             Ok(report) => {
