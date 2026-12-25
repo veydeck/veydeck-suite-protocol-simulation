@@ -181,6 +181,11 @@ async function checkHttpHeaders(page, ui, rules, en) {
   await global.locator('[data-ui="add-header"]').press("Enter");
   await input("header-name").first().fill("X-Source");
   await input("header-value").first().fill("global");
+  // 点击窗口外的遮罩后仍可继续编辑，且保留已填写的规则和响应头。
+  const overlay = ui("create-rule-dialog");
+  await overlay.click({ position: { x: 4, y: 4 } });
+  await expect(input("rule-name")).toHaveValue("HTTP headers");
+  await expect(input("header-value").first()).toHaveValue("global");
   await global.locator('[data-ui="add-header"]').click();
   const name = input("header-name").nth(1);
   for (const bad of ["bad name", "SERVER", "Content-Length", "x-source"]) {
@@ -285,10 +290,24 @@ async function checkHttpHeaders(page, ui, rules, en) {
   await ui("rule-json").click();
   const direct = { headers: { "X-Test": "json" } };
   await json.fill(JSON.stringify(direct));
+  await overlay.click({ position: { x: 4, y: 4 } });
+  await expect(json).toHaveValue(JSON.stringify(direct));
   await ui("submit-rule").click();
   await expect(json).not.toBeVisible();
   assert.equal(rules.length, 2);
   assert.deepEqual(JSON.parse(rules[1].configJson).behavior, direct);
+
+  // 禁用遮罩关闭后，三种主动退出方式仍然可用。
+  for (const close of [
+    () => ui("cancel-rule").click(),
+    () => overlay.getByRole("button").filter({ hasText: "×" }).click(),
+    () => page.keyboard.press("Escape"),
+  ]) {
+    await ui("create-rule").click();
+    await expect(overlay).toBeVisible();
+    await close();
+    await expect(overlay).not.toBeVisible();
+  }
 }
 
 (async () => {

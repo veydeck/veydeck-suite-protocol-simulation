@@ -2744,7 +2744,9 @@ const handleDownloadPcap = async (row: SimInstance) => {
 
     <!-- 弹窗：新建自定义规则 -->
     <VeyDialog
+      data-ui="create-rule-dialog"
       :visible="isRuleDialogOpen"
+      :close-on-click-overlay="false"
       :title="t('app.simulation.rules.newBtn')"
       width="800px"
       @close="isRuleDialogOpen = false"
@@ -3295,7 +3297,11 @@ const handleDownloadPcap = async (row: SimInstance) => {
 
       <template #footer>
         <div class="flex-layout flex-end gap-layout">
-          <VeyButton type="secondary" @click="isRuleDialogOpen = false">
+          <VeyButton
+            type="secondary"
+            data-ui="cancel-rule"
+            @click="isRuleDialogOpen = false"
+          >
             {{ t("confirmation.cancel") }}
           </VeyButton>
           <VeyButton
