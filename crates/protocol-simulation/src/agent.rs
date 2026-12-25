@@ -68,6 +68,11 @@ pub struct AgentApiError {
 }
 
 impl AgentApiError {
+    /// 区分会话确实不存在与 Agent 暂时不可达。
+    pub fn is_not_found(&self) -> bool {
+        self.status == reqwest::StatusCode::NOT_FOUND
+    }
+
     pub fn is_port_unavailable(&self) -> bool {
         self.status == reqwest::StatusCode::CONFLICT
             && self.code.as_deref() == Some("SUITE_WORKLOAD_PORT_UNAVAILABLE")
@@ -94,6 +99,7 @@ impl std::error::Error for AgentApiError {}
 #[serde(rename_all = "camelCase")]
 pub struct StartPcapResponse {
     pub capture_id: String,
+    pub duration_seconds: i64,
     #[serde(default)]
     pub endpoints: Vec<CaptureEndpoint>,
 }
@@ -169,13 +175,18 @@ impl AgentClient {
         Ok(())
     }
 
-    pub async fn start_pcap(&self, workload_id: &str) -> anyhow::Result<StartPcapResponse> {
+    /// 仅传入所选时长，监听端点由 Agent 根据工作负载确定。
+    pub async fn start_pcap(
+        &self,
+        workload_id: &str,
+        duration_seconds: i64,
+    ) -> anyhow::Result<StartPcapResponse> {
         let runtime = self.runtime_client("captures.manage").await?;
         let response = runtime
             .request::<serde_json::Value>(
                 Method::POST,
                 &format!("/api/v1/agent/suite-runtime/workloads/{workload_id}/captures"),
-                None,
+                Some(&serde_json::json!({"durationSeconds":duration_seconds})),
             )
             .await
             .map_err(runtime_error)?;
@@ -185,23 +196,48 @@ impl AgentClient {
             .context("invalid Agent suite pcap start response")
     }
 
-    pub async fn stop_pcap(&self, workload_id: &str, capture_id: &str) -> anyhow::Result<Vec<u8>> {
+    /// 提前检查是否已到达文件上限，避免未领取结果超过保留期。
+    pub async fn pcap_completed(
+        &self,
+        workload_id: &str,
+        capture_id: &str,
+    ) -> anyhow::Result<bool> {
+        #[derive(Deserialize)]
+        struct Status {
+            completed: bool,
+        }
         let runtime = self.runtime_client("captures.manage").await?;
-        let response = runtime
-            .request::<serde_json::Value>(
-                Method::POST,
-                &format!(
-                    "/api/v1/agent/suite-runtime/workloads/{workload_id}/captures/{capture_id}/finish"
-                ),
-                None,
-            )
-            .await
-            .map_err(runtime_error)?;
-        Ok(response
-            .bytes()
-            .await
-            .context("invalid Agent suite pcap payload")?
-            .to_vec())
+        let path =
+            format!("/api/v1/agent/suite-runtime/workloads/{workload_id}/captures/{capture_id}");
+        tokio::time::timeout(super::pcap::AGENT_IDLE_TIMEOUT, async {
+            let response = runtime
+                .request::<serde_json::Value>(Method::GET, &path, None)
+                .await
+                .map_err(runtime_error)?;
+            Ok(response.json::<Status>().await?.completed)
+        })
+        .await
+        .context("timed out checking PCAP status")?
+    }
+
+    /// 交由调用方按块读取结果，避免在领取和写盘时重复分配整个文件。
+    pub async fn stop_pcap(
+        &self,
+        workload_id: &str,
+        capture_id: &str,
+    ) -> anyhow::Result<reqwest::Response> {
+        let runtime = self.runtime_client("captures.manage").await?;
+        // 等待首部和后续分块分别计时，不给整个大文件设置短时限。
+        let path = format!(
+            "/api/v1/agent/suite-runtime/workloads/{workload_id}/captures/{capture_id}/finish"
+        );
+        tokio::time::timeout(
+            super::pcap::AGENT_IDLE_TIMEOUT,
+            runtime.request::<serde_json::Value>(Method::POST, &path, None),
+        )
+        .await
+        .context("timed out waiting for PCAP response")?
+        .map_err(runtime_error)
     }
 
     pub async fn list_workloads(&self) -> anyhow::Result<Vec<WorkloadSummary>> {

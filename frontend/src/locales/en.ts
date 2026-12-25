@@ -395,28 +395,31 @@ const en = {
         autoRefresh: "Auto Refresh (10s)",
         refresh: "Refresh Now",
         messages: {
-          downloadSuccess: "Binary PCAP forensics downloaded successfully",
           downloadFailed: "Failed to download PCAP file",
         },
       },
       forensic: {
-        startBtn: "Start Live Forensic",
-        stopBtn: "Stop Capture",
+        duration: "Capture duration for {name}",
+        seconds: "{count} sec",
+        minutes: "{count} min",
+        sizeLimit: "Stopped at the 512 MiB limit",
+        limitHint: "Capture stops automatically at 512 MiB.",
+        startBtn: "Start",
+        stopBtn: "Stop",
         downloadBtn: "Download PCAP",
-        resetTip:
-          "Are you sure you want to reset and permanently shred this PCAP capture from the cloud? The physical file will be deleted permanently and cannot be recovered!",
-        resetTitle: "Reset & Shred PCAP",
-        liveRecording: "Live Capture Recording...",
-        intercepting: "Intercepting packets...",
-        resetBtn: "RESET",
+        deleteTip:
+          "Delete this instance’s PCAP file? This cannot be undone. Downloaded copies are unaffected.",
+        deleteTitle: "Delete PCAP file",
+        liveRecording: "Capture in progress",
+        intercepting: "Capture in progress",
+        deleteBtn: "Delete",
         messages: {
-          startSuccess: "Live forensic capturing successfully started",
-          startFailed: "Failed to start forensic capture",
-          stopSuccess:
-            "Forensic capture successfully stopped, packet uploaded successfully.",
-          stopFailed: "Failed to stop forensic capture",
-          resetSuccess: "PCAP forensic packet successfully reset",
-          resetFailed: "Failed to reset PCAP forensic packet",
+          startSuccess: "Capture started",
+          startFailed: "Failed to start capture",
+          stopSuccess: "Capture stopped and PCAP file saved",
+          stopFailed: "Failed to stop capture",
+          deleteSuccess: "PCAP file deleted",
+          deleteFailed: "Failed to delete PCAP file",
           emptyPcap:
             "No traffic captured during this forensic period, no packets available.",
           stopCommandSent:

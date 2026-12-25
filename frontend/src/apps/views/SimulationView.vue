@@ -89,7 +89,7 @@ const simulationTabs = computed(() => [
 
 /** 只在实际请求对应的控件中展示忙碌状态。 */
 const deletingRule = ref<number | null>(null);
-const downloading = ref<string | null>(null);
+
 const deploymentsLoading = ref(false),
   deploymentsReady = ref(false),
   deploymentsFailed = ref(false);
@@ -651,7 +651,7 @@ const loadNodeInstances = async (silent = false) => {
     selectedInstanceIds.value = selectedInstanceIds.value.filter((id) =>
       present.has(id),
     );
-    prunePcapStartClientTimes();
+    pruneCaptureSelections();
     deploymentsReady.value = true;
     deploymentsFailed.value = false;
   } catch {
@@ -701,51 +701,54 @@ watch(activeTab, (tab) => {
 /** 秒级递增的系统当前时间戳，用于本地实时倒计时/正计时运算 */
 const nowSec = ref(Math.floor(Date.now() / 1000));
 let timerId: ReturnType<typeof setInterval> | null = null;
-let refreshingExpiredCaptures = false;
-const pcapStartClientTimes = ref<Record<string, number>>({});
+const defaultCaptureDuration = 300;
+const captureDurations = ref<Record<string, number>>({});
+const captureDurationOptions = computed(() =>
+  [30, 60, 180, 300, 600, 900, 1800].map((value) => ({
+    value,
+    label:
+      value < 60
+        ? t("app.simulation.forensic.seconds", { count: value })
+        : t("app.simulation.forensic.minutes", { count: value / 60 }),
+  })),
+);
 
-const getPcapStartTime = (row: SimInstance) =>
-  pcapStartClientTimes.value[row.instanceId] ?? row.pcapStartTime;
+/** 时长选择只属于本次、当前实例，开始后以服务端持久化的时长为准。 */
+function selectCaptureDuration(
+  instanceId: string,
+  value: string | number | null,
+) {
+  if (typeof value === "number") captureDurations.value[instanceId] = value;
+}
 
-const setPcapStartClientTime = (instanceId: string) => {
-  pcapStartClientTimes.value = {
-    ...pcapStartClientTimes.value,
-    [instanceId]: Math.floor(Date.now() / 1000),
-  };
-};
-
-const clearPcapStartClientTime = (instanceId: string) => {
-  const next = { ...pcapStartClientTimes.value };
-  delete next[instanceId];
-  pcapStartClientTimes.value = next;
-};
-
-const prunePcapStartClientTimes = () => {
-  const capturingIds = new Set(
+/** 刷新保留空闲行的选择，删除成品或重新部署后恢复默认值。 */
+function pruneCaptureSelections() {
+  const idle = new Set(
     instances.value
-      .filter((instance) => instance.pcapStatus === "capturing")
-      .map((instance) => instance.instanceId),
+      .filter((item) => item.pcapStatus === "idle")
+      .map((item) => item.instanceId),
   );
-  pcapStartClientTimes.value = Object.fromEntries(
-    Object.entries(pcapStartClientTimes.value).filter(([instanceId]) =>
-      capturingIds.has(instanceId),
-    ),
-  );
-};
+  for (const id of Object.keys(captureDurations.value)) {
+    if (!idle.has(id)) delete captureDurations.value[id];
+  }
+}
 
-/**
- * 计算并格式化当前实例开启抓包取证的累计运行流逝时间（例如: 01:23 / 05:00）
- * @param row 目标仿真运行实例
- */
-const getCaptureTimeStr = (row: SimInstance) => {
-  const startedAt = getPcapStartTime(row);
-  if (!startedAt) return "00:00 / 05:00";
-  const elapsed = Math.max(0, nowSec.value - startedAt);
-  const pad = (num: number) => String(num).padStart(2, "0");
-  const m = Math.floor(elapsed / 60);
-  const s = elapsed % 60;
-  return `${pad(m)}:${pad(s)} / 05:00`;
-};
+/** 格式化时长，服务端领取文件期间进度停在本次上限。 */
+function formatCaptureTime(seconds: number) {
+  return [Math.floor(seconds / 60), seconds % 60]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
+
+/** 页面重新打开后仍按原会话的开始时间显示进度。 */
+function getCaptureTimeStr(row: SimInstance) {
+  const duration = row.pcapDurationSeconds;
+  const elapsed = Math.min(
+    duration,
+    Math.max(0, nowSec.value - (row.pcapStartTime ?? nowSec.value)),
+  );
+  return formatCaptureTime(elapsed) + " / " + formatCaptureTime(duration);
+}
 
 /** 正在执行 PCAP 状态切换的实例 ID 集合，用于按行展示 loading 状态。 */
 const togglingPcapInstanceIds = ref<string[]>([]);
@@ -773,15 +776,18 @@ const applyInstanceUpdate = (updated: SimInstance) => {
     (item) => item.instanceId === updated.instanceId,
   );
   if (index === -1) return;
+  // 作废操作完成前启动的刷新，防止旧响应覆盖新的抓包状态。
+  ++instanceRequest;
+  deploymentsLoading.value = false;
   instances.value.splice(index, 1, updated);
-  prunePcapStartClientTimes();
+  pruneCaptureSelections();
 };
 
 const isCaptureActive = (row: SimInstance) =>
   row.pcapStatus === "capturing" && !!row.pcapStartTime;
 
 const isCaptureStarting = (row: SimInstance) =>
-  isTogglingPcap(row.instanceId) ||
+  (row.pcapStatus === "idle" && isTogglingPcap(row.instanceId)) ||
   (row.pcapStatus === "capturing" && !row.pcapStartTime);
 
 /**
@@ -792,10 +798,12 @@ const handleStartCapture = async (row: SimInstance) => {
   if (isTogglingPcap(row.instanceId)) return;
   setPcapToggling(row.instanceId, true);
   try {
-    const res = await simulationApi.startCapture(row.instanceId);
+    const res = await simulationApi.startCapture(
+      row.instanceId,
+      captureDurations.value[row.instanceId] ?? defaultCaptureDuration,
+    );
     if (res.success && res.data) {
       nowSec.value = Math.floor(Date.now() / 1000);
-      setPcapStartClientTime(row.instanceId);
       applyInstanceUpdate(res.data);
       notificationStore.success(
         t("app.simulation.forensic.messages.startSuccess"),
@@ -830,7 +838,6 @@ const handleStopCapture = async (row: SimInstance) => {
     const res = await simulationApi.stopCapture(row.instanceId);
     if (res.success && res.data) {
       applyInstanceUpdate(res.data);
-      clearPcapStartClientTime(row.instanceId);
       if (res.data.pcapStatus === "idle") {
         const message = t("app.simulation.forensic.messages.emptyPcap");
         notificationStore.warning(message);
@@ -856,35 +863,35 @@ const handleStopCapture = async (row: SimInstance) => {
 };
 
 /**
- * 重置仿真实例的抓包取证状态，物理擦除之前已持久化存盘的 PCAP 数据文件
+ * 删除当前实例的 PCAP 成品，已下载到本地的文件不受影响。
  * @param row 目标仿真运行实例
  */
-const handleResetPcap = async (row: SimInstance) => {
+const handleDeletePcap = async (row: SimInstance) => {
   if (isTogglingPcap(row.instanceId)) return;
   const confirmed = await modalStore.showConfirmation(
-    t("app.simulation.forensic.resetTip"),
-    t("app.simulation.forensic.resetTitle"),
+    t("app.simulation.forensic.deleteTip"),
+    t("app.simulation.forensic.deleteTitle"),
+    t("app.simulation.forensic.deleteBtn"),
   );
   if (confirmed) {
     setPcapToggling(row.instanceId, true);
     try {
-      const res = await simulationApi.resetCapture(row.instanceId);
+      const res = await simulationApi.deleteCapture(row.instanceId);
       if (res.success && res.data) {
         applyInstanceUpdate(res.data);
-        clearPcapStartClientTime(row.instanceId);
         notificationStore.success(
-          t("app.simulation.forensic.messages.resetSuccess"),
+          t("app.simulation.forensic.messages.deleteSuccess"),
         );
       } else {
         notificationStore.error(
-          res.message || t("app.simulation.forensic.messages.resetFailed"),
+          res.message || t("app.simulation.forensic.messages.deleteFailed"),
         );
       }
     } catch (err: unknown) {
       const errMsg =
         err instanceof Error
           ? err.message
-          : t("app.simulation.forensic.messages.resetFailed");
+          : t("app.simulation.forensic.messages.deleteFailed");
       notificationStore.error(errMsg);
     } finally {
       setPcapToggling(row.instanceId, false);
@@ -915,27 +922,25 @@ onMounted(() => {
   void loadRules();
   void loadNodeInstances();
 
-  // 维持秒级累加计时器，服务于流量捕获倒计时的状态刷新
+  // 活动期间定期刷新以发现提前达到文件上限的会话，到期时立即刷新。
+  let nextCaptureRefresh = 0;
   timerId = setInterval(() => {
     nowSec.value = Math.floor(Date.now() / 1000);
-    const hasExpiredCapture = instances.value.some((instance) => {
-      const startedAt = getPcapStartTime(instance);
-      return (
-        instance.pcapStatus === "capturing" &&
-        !!startedAt &&
-        nowSec.value - startedAt >= 300
-      );
-    });
     if (
-      activeTab.value === "deployments" &&
-      hasExpiredCapture &&
-      !deploymentsLoading.value &&
-      !refreshingExpiredCaptures
-    ) {
-      refreshingExpiredCaptures = true;
-      void loadNodeInstances(true).finally(() => {
-        refreshingExpiredCaptures = false;
-      });
+      activeTab.value !== "deployments" ||
+      deploymentsLoading.value ||
+      togglingPcapInstanceIds.value.length
+    )
+      return;
+    const captures = instances.value.filter(isCaptureActive);
+    if (!captures.length) return;
+    const due = captures.some(
+      (row) =>
+        nowSec.value === (row.pcapStartTime ?? 0) + row.pcapDurationSeconds,
+    );
+    if (due || nowSec.value >= nextCaptureRefresh) {
+      nextCaptureRefresh = nowSec.value + 5;
+      void loadNodeInstances(true);
     }
   }, 1000);
 });
@@ -2089,42 +2094,24 @@ const methodOptions = computed(() => [
   { value: "OPTIONS", label: "OPTIONS" },
 ]);
 
-/**
- * 根据实例监听端口和规则 ID 生成可读的 PCAP 下载文件名。
- * 例如：`veydeck-8080-190001.pcap`。
- * @param row 目标仿真运行实例
- */
-const getFriendlyPcapFilename = (row: SimInstance) =>
-  `veydeck-${row.listenPort}-${row.ruleId}.pcap`;
+// 同一桌面可打开多个套件窗口，下载目标只属于当前窗口。
+const downloadTarget =
+  "pcap-" + crypto.getRandomValues(new Uint32Array(2)).join("-");
+const downloadForm = ref<HTMLFormElement | null>(null);
 
-/**
- * 按仿真实例下载关联取证 PCAP 包，由后端记录可信操作日志。
- * 下载成功后动态建立临时文件锚点链接，由浏览器拉起标准下载。
- * @param row 目标仿真运行实例
- */
-const handleDownloadPcap = async (row: SimInstance) => {
-  if (!row.pcapFilePath) return;
-  if (downloading.value) return;
-  downloading.value = row.instanceId;
-  try {
-    const blob = await simulationApi.downloadPcap(row.instanceId);
-    const friendlyFilename = getFriendlyPcapFilename(row);
+/** 让浏览器直接写入附件，避免把完整的 PCAP 缓存在页面内。 */
+const handleDownloadPcap = (row: SimInstance) => {
+  const form = downloadForm.value;
+  if (!row.pcapFilePath || !form) return;
+  form.action = simulationApi.pcapDownloadUrl(row.instanceId);
+  form.submit();
+};
 
-    const blobUrl = window.URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = blobUrl;
-    link.download = friendlyFilename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.URL.revokeObjectURL(blobUrl);
-    notificationStore.success(
-      t("app.simulation.logs.messages.downloadSuccess"),
-    );
-  } catch {
+/** 成功的附件不会导航页面，仅在目标框架加载错误响应时提示。 */
+const handleDownloadResponse = (event: Event) => {
+  const frame = event.currentTarget as HTMLIFrameElement;
+  if (frame.contentDocument?.URL !== "about:blank") {
     notificationStore.error(t("app.simulation.logs.messages.downloadFailed"));
-  } finally {
-    downloading.value = null;
   }
 };
 </script>
@@ -2135,6 +2122,21 @@ const handleDownloadPcap = async (row: SimInstance) => {
     data-veydeck-app="simulation"
     data-page="simulation-dashboard"
   >
+    <form
+      ref="downloadForm"
+      hidden
+      method="post"
+      :target="downloadTarget"
+      data-ui="pcap-download-form"
+    />
+    <iframe
+      hidden
+      :name="downloadTarget"
+      title="PCAP"
+      sandbox="allow-same-origin allow-downloads"
+      data-ui="pcap-download-target"
+      @load="handleDownloadResponse"
+    />
     <!-- 头部横幅与 Tab 选项卡 -->
     <div class="dashboard-header" data-slot="header">
       <VeyTabs
@@ -2281,7 +2283,6 @@ const handleDownloadPcap = async (row: SimInstance) => {
                   <template v-else-if="isCaptureStarting(toInstance(row))">
                     <VeyButton
                       type="primary"
-                      size="small"
                       data-ui="start-forensic-loading"
                       loading
                       disabled
@@ -2291,12 +2292,17 @@ const handleDownloadPcap = async (row: SimInstance) => {
                   </template>
                   <template v-else-if="toInstance(row).pcapStatus === 'ready'">
                     <div class="ready-wrapper">
+                      <span
+                        v-if="toInstance(row).pcapSizeLimited"
+                        class="size-limit"
+                        data-ui="pcap-size-limit"
+                        >{{ t("app.simulation.forensic.sizeLimit") }}</span
+                      >
                       <VeyButton
                         type="primary"
                         size="small"
                         data-ui="download-pcap"
-                        :disabled="!!downloading"
-                        :loading="downloading === row.instanceId"
+                        :disabled="isTogglingPcap(row.instanceId)"
                         @click="handleDownloadPcap(toInstance(row))"
                       >
                         {{ t("app.simulation.forensic.downloadBtn") }}
@@ -2304,27 +2310,48 @@ const handleDownloadPcap = async (row: SimInstance) => {
                       <VeyButton
                         type="danger"
                         size="small"
-                        data-ui="reset-forensic"
+                        data-ui="delete-forensic"
                         :loading="isTogglingPcap(toInstance(row).instanceId)"
-                        :disabled="isTogglingPcap(toInstance(row).instanceId)"
-                        @click="handleResetPcap(toInstance(row))"
-                        :title="t('app.simulation.forensic.resetTitle')"
+                        :disabled="isTogglingPcap(row.instanceId)"
+                        @click="handleDeletePcap(toInstance(row))"
+                        :title="t('app.simulation.forensic.deleteTitle')"
                       >
-                        {{ t("app.simulation.forensic.resetBtn") }}
+                        {{ t("app.simulation.forensic.deleteBtn") }}
                       </VeyButton>
                     </div>
                   </template>
                   <template v-else>
-                    <VeyButton
-                      type="primary"
-                      size="small"
-                      data-ui="start-forensic"
-                      :loading="isTogglingPcap(toInstance(row).instanceId)"
-                      :disabled="isTogglingPcap(toInstance(row).instanceId)"
-                      @click="handleStartCapture(toInstance(row))"
+                    <div
+                      class="capture-controls"
+                      :title="t('app.simulation.forensic.limitHint')"
                     >
-                      {{ t("app.simulation.forensic.startBtn") }}
-                    </VeyButton>
+                      <VeySelect
+                        class="duration-select"
+                        data-ui="capture-duration"
+                        :aria-label="
+                          t('app.simulation.forensic.duration', {
+                            name: row.ruleName,
+                          })
+                        "
+                        :model-value="
+                          captureDurations[row.instanceId] ??
+                          defaultCaptureDuration
+                        "
+                        :options="captureDurationOptions"
+                        :disabled="row.status !== 'active'"
+                        @update:model-value="
+                          selectCaptureDuration(row.instanceId, $event)
+                        "
+                      />
+                      <VeyButton
+                        type="primary"
+                        data-ui="start-forensic"
+                        :disabled="row.status !== 'active'"
+                        @click="handleStartCapture(toInstance(row))"
+                      >
+                        {{ t("app.simulation.forensic.startBtn") }}
+                      </VeyButton>
+                    </div>
                   </template>
                 </div>
               </template>
@@ -3805,16 +3832,24 @@ const handleDownloadPcap = async (row: SimInstance) => {
   align-items: center;
 }
 
-.capturing-wrapper {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
+.capturing-wrapper,
+.capture-controls,
 .ready-wrapper {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
+  gap: var(--vdl-space-2);
+}
+.duration-select {
+  width: 98px;
+}
+.ready-wrapper {
+  flex-wrap: wrap;
+}
+.size-limit {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--vdl-text-secondary);
 }
 
 .rule-name-cell {

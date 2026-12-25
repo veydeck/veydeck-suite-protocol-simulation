@@ -1,6 +1,7 @@
 /** 仅使用离线构建产物和模拟 API 响应，验证列表、通知与语言。 */
 import { chromium, expect } from "@playwright/test";
 import path from "node:path";
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 
 /** 模拟读取失败、恢复和刷新，禁止连接外部服务。 */
@@ -24,13 +25,66 @@ async function check(browser, locale, colorScheme, width, height) {
     ruleName: "Demo",
     protocol: "demo",
     status: "running",
+    pcapStatus: "idle",
+    pcapDurationSeconds: 300,
+    pcapSizeLimited: false,
     endpoints: [],
     createdAt: "2026-01-01",
     updatedAt: "2026-01-01",
   };
+  const second = { ...row, id: "other", ruleName: "Other" };
+  let includeSecond = false;
+  const captureRequests = [];
+  let downloadCount = 0;
   const ui = (name) => page.locator('[data-ui="' + name + '"]');
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
+    if (
+      url.origin === "https://suite.invalid" &&
+      url.pathname.startsWith("/api/instances/demo/pcap")
+    ) {
+      const request = route.request();
+      if (request.method() === "POST" && url.pathname.endsWith("/download")) {
+        assert.ok(request.isNavigationRequest());
+        if (++downloadCount > 1) {
+          return route.fulfill({ status: 404, json: { success: false } });
+        }
+        return route.fulfill({
+          headers: {
+            "content-type": "application/vnd.tcpdump.pcap",
+            "content-disposition": 'attachment; filename="veydeck-80-1.pcap"',
+          },
+          body: Buffer.alloc(44, 42),
+        });
+      }
+      if (request.method() === "POST" && url.pathname.endsWith("/start")) {
+        const body = request.postDataJSON();
+        captureRequests.push(body);
+        Object.assign(row, {
+          pcapStatus: "capturing",
+          pcapStartTime: Math.floor(Date.now() / 1000),
+          pcapDurationSeconds: body.durationSeconds,
+        });
+      } else if (
+        request.method() === "POST" &&
+        url.pathname.endsWith("/stop")
+      ) {
+        Object.assign(row, {
+          pcapStatus: "ready",
+          pcapStartTime: null,
+          pcapFilePath: "pcap_demo.pcap",
+        });
+      } else if (request.method() === "DELETE") {
+        Object.assign(row, {
+          pcapStatus: "idle",
+          pcapStartTime: null,
+          pcapDurationSeconds: 300,
+          pcapSizeLimited: false,
+          pcapFilePath: null,
+        });
+      } else return route.abort();
+      return route.fulfill({ json: { success: true, data: row } });
+    }
     if (
       url.origin === "https://suite.invalid" &&
       url.pathname === "/api/rules" &&
@@ -67,7 +121,8 @@ async function check(browser, locale, colorScheme, width, height) {
       });
     const ok = (data) => route.fulfill({ json: { success: true, data } });
     const fail = () => route.fulfill({ status: 503, json: { success: false } });
-    if (uri === "/api/instances") return failed ? fail() : ok([row]);
+    if (uri === "/api/instances")
+      return failed ? fail() : ok(includeSecond ? [row, second] : [row]);
     if (uri === "/api/rules") {
       ruleRequests++;
       return ok(rules);
@@ -154,6 +209,10 @@ async function check(browser, locale, colorScheme, width, height) {
     await expect(ui("instance-audit-table")).toContainText("Example entry");
     await page.keyboard.press("Escape");
   }
+  failed = false;
+  includeSecond = true;
+  await ui("refresh-list").click();
+  await checkCapture(page, ui, row, captureRequests, en);
   await page.getByRole("tab").nth(1).click();
   await expect(ui("sim-rules-table")).toBeVisible();
   await expect(ui("refresh-list")).toBeEnabled();
@@ -166,6 +225,71 @@ async function check(browser, locale, colorScheme, width, height) {
   await checkHttpHeaders(page, ui, rules, en);
   assert.deepEqual(errors, []);
   await page.close();
+}
+
+/** 验证每个实例独立选择时长、服务端计时、提前结束和成品删除。 */
+async function checkCapture(page, ui, row, requests, en) {
+  const duration = ui("sim-deployments-table").getByRole("combobox");
+  const minutes = (n) => (en ? n + " min" : n + " 分钟");
+  await expect(duration).toHaveCount(2);
+  await expect(duration.first()).toHaveText(minutes(5));
+  await duration.first().click();
+  await expect(page.getByRole("option")).toHaveCount(7);
+  await page.getByRole("option", { name: minutes(30), exact: true }).click();
+  await expect(duration.first()).toHaveText(minutes(30));
+  await expect(duration.last()).toHaveText(minutes(5));
+  await ui("start-forensic").first().click();
+  await expect(ui("stop-forensic")).toContainText("/ 30:00");
+  assert.deepEqual(requests, [{ durationSeconds: 1800 }]);
+  await expect(duration).toHaveCount(1);
+  row.pcapStartTime -= 360;
+  await ui("refresh-list").click();
+  await expect(ui("stop-forensic")).toContainText("06:");
+  await ui("stop-forensic").click();
+  await expect(ui("download-pcap")).toBeVisible();
+  const pending = page.waitForEvent("download");
+  await ui("download-pcap").click();
+  const download = await pending;
+  assert.equal(download.suggestedFilename(), "veydeck-80-1.pcap");
+  assert.deepEqual(await readFile(await download.path()), Buffer.alloc(44, 42));
+  await ui("download-pcap").click();
+  const failure = page.getByText(
+    en ? "Failed to download PCAP file" : "下载 PCAP 失败",
+    { exact: true },
+  );
+  await expect(failure).toBeVisible();
+  await page
+    .getByRole("alert")
+    .filter({ has: failure })
+    .getByRole("button")
+    .click();
+  await expect(failure).toBeHidden();
+  assert.equal(page.url(), "https://suite.invalid/");
+  await expect(ui("delete-forensic")).toHaveText(en ? "Delete" : "删除");
+  const confirm = page.getByRole("alertdialog");
+  await ui("delete-forensic").click();
+  await expect(confirm).toContainText("PCAP");
+  await page.keyboard.press("Escape");
+  await expect(ui("download-pcap")).toBeVisible();
+  await ui("delete-forensic").click();
+  await confirm
+    .getByRole("button", { name: en ? "Delete" : "删除", exact: true })
+    .click();
+  await expect(duration).toHaveCount(2);
+  await expect(duration.first()).toHaveText(minutes(5));
+  await ui("start-forensic").first().click();
+  await expect(ui("stop-forensic")).toContainText("/ 05:00");
+  assert.equal(requests[1].durationSeconds, 300);
+  Object.assign(row, {
+    pcapStatus: "ready",
+    pcapStartTime: null,
+    pcapSizeLimited: true,
+    pcapFilePath: "pcap_demo.pcap",
+  });
+  await expect(ui("pcap-size-limit")).toContainText("512 MiB", {
+    timeout: 8000,
+  });
+  await expect(ui("download-pcap")).toBeVisible();
 }
 
 /** 检查表单与高级模式互转、错误拦截、提交字段和详情显示。 */
@@ -316,7 +440,7 @@ async function checkHttpHeaders(page, ui, rules, en) {
     await check(browser, "en-US", "dark", 960, 610);
     await check(browser, "zh-CN", "light", 1200, 750);
     console.log(
-      "PASS: 首次重试、刷新勾选、审计列表、请求去重、双主题、中英文布局和 HTTP 响应头",
+      "PASS: 首次重试、刷新勾选、审计列表、请求去重、双主题、中英文布局、HTTP 响应头、抓包时长和原生附件下载",
     );
   } finally {
     await browser.close();

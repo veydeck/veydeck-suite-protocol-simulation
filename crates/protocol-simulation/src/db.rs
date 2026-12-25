@@ -21,6 +21,8 @@ struct InstanceRow {
     error_message: Option<String>,
     pcap_status: String,
     pcap_start_time: Option<i64>,
+    pcap_duration_seconds: i64,
+    pcap_size_limited: bool,
     pcap_capture_id: Option<String>,
     pcap_file_path: Option<String>,
     created_at: String,
@@ -235,6 +237,8 @@ pub async fn init(db: &SqlitePool) -> anyhow::Result<()> {
             error_message TEXT,
             pcap_status TEXT NOT NULL DEFAULT 'idle',
             pcap_start_time INTEGER,
+            pcap_duration_seconds INTEGER NOT NULL DEFAULT 300,
+            pcap_size_limited INTEGER NOT NULL DEFAULT 0,
             pcap_capture_id TEXT,
             pcap_file_path TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -245,6 +249,26 @@ pub async fn init(db: &SqlitePool) -> anyhow::Result<()> {
     )
     .execute(db)
     .await?;
+
+    // 为已有实例保留原先五分钟的抓包期限，避免升级时丢失正在进行的取证。
+    let columns =
+        sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('instances')")
+            .fetch_all(db)
+            .await?;
+    if !columns.iter().any(|name| name == "pcap_duration_seconds") {
+        sqlx::query(
+            "ALTER TABLE instances ADD COLUMN pcap_duration_seconds INTEGER NOT NULL DEFAULT 300",
+        )
+        .execute(db)
+        .await?;
+    }
+    if !columns.iter().any(|name| name == "pcap_size_limited") {
+        sqlx::query(
+            "ALTER TABLE instances ADD COLUMN pcap_size_limited INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(db)
+        .await?;
+    }
 
     sqlx::query(
         r#"
@@ -479,7 +503,7 @@ pub async fn list_instances(db: &SqlitePool) -> anyhow::Result<Vec<Instance>> {
     let rows = sqlx::query_as::<_, InstanceRow>(
         r#"
         SELECT id, rule_id, rule_name, protocol, callback_token, status, workload_id,
-               error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path,
+               error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path, pcap_duration_seconds, pcap_size_limited,
                created_at, updated_at
           FROM instances
          ORDER BY created_at DESC
@@ -540,10 +564,10 @@ pub async fn insert_instance_if_port_available(
         r#"
         INSERT INTO instances (
             id, rule_id, rule_name, protocol, callback_token,
-            status, workload_id, error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path,
+            status, workload_id, error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path, pcap_duration_seconds, pcap_size_limited,
             created_at, updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
         "#,
     )
     .bind(&instance.id)
@@ -558,6 +582,8 @@ pub async fn insert_instance_if_port_available(
     .bind(instance.pcap_start_time)
     .bind(&instance.pcap_capture_id)
     .bind(&instance.pcap_file_path)
+    .bind(instance.pcap_duration_seconds)
+    .bind(instance.pcap_size_limited)
     .bind(&instance.created_at)
     .bind(&instance.updated_at)
     .execute(&mut *transaction)
@@ -591,7 +617,7 @@ pub async fn get_instance(db: &SqlitePool, id: &str) -> anyhow::Result<Option<In
     let row = sqlx::query_as::<_, InstanceRow>(
         r#"
         SELECT id, rule_id, rule_name, protocol, callback_token, status, workload_id,
-               error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path,
+               error_message, pcap_status, pcap_start_time, pcap_capture_id, pcap_file_path, pcap_duration_seconds, pcap_size_limited,
                created_at, updated_at
           FROM instances
          WHERE id = ?1
@@ -632,6 +658,8 @@ async fn hydrate_instance(db: &SqlitePool, row: InstanceRow) -> anyhow::Result<I
         error_message: row.error_message,
         pcap_status: row.pcap_status,
         pcap_start_time: row.pcap_start_time,
+        pcap_duration_seconds: row.pcap_duration_seconds,
+        pcap_size_limited: row.pcap_size_limited,
         pcap_capture_id: row.pcap_capture_id,
         pcap_file_path: row.pcap_file_path,
         created_at: row.created_at,
@@ -675,14 +703,61 @@ pub async fn update_instance_status(
     get_instance(db, id).await
 }
 
+/// 状态与相关字段一次性写入，避免删除后遗留旧时长或文件标记。
+pub enum PcapState<'a> {
+    Idle,
+    Capturing {
+        started_at: i64,
+        duration_seconds: i64,
+        capture_id: &'a str,
+    },
+    Ready {
+        file_name: &'a str,
+        duration_seconds: i64,
+        size_limited: bool,
+    },
+}
+
+/// 只在活动会话中保留 Agent ID，成品文件记录实际停止原因。
 pub async fn update_pcap_state(
     db: &SqlitePool,
     id: &str,
-    pcap_status: &str,
-    pcap_start_time: Option<i64>,
-    pcap_capture_id: Option<&str>,
-    pcap_file_path: Option<&str>,
+    state: PcapState<'_>,
 ) -> anyhow::Result<Option<Instance>> {
+    let (status, start, capture, file, duration, limited) = match state {
+        PcapState::Idle => (
+            "idle",
+            None,
+            None,
+            None,
+            super::pcap::DEFAULT_DURATION,
+            false,
+        ),
+        PcapState::Capturing {
+            started_at,
+            duration_seconds,
+            capture_id,
+        } => (
+            "capturing",
+            Some(started_at),
+            Some(capture_id),
+            None,
+            duration_seconds,
+            false,
+        ),
+        PcapState::Ready {
+            file_name,
+            duration_seconds,
+            size_limited,
+        } => (
+            "ready",
+            None,
+            None,
+            Some(file_name),
+            duration_seconds,
+            size_limited,
+        ),
+    };
     sqlx::query(
         r#"
         UPDATE instances
@@ -690,15 +765,19 @@ pub async fn update_pcap_state(
                pcap_start_time = ?3,
                pcap_capture_id = ?4,
                pcap_file_path = ?5,
+               pcap_duration_seconds = ?6,
+               pcap_size_limited = ?7,
                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?1
         "#,
     )
     .bind(id)
-    .bind(pcap_status)
-    .bind(pcap_start_time)
-    .bind(pcap_capture_id)
-    .bind(pcap_file_path)
+    .bind(status)
+    .bind(start)
+    .bind(capture)
+    .bind(file)
+    .bind(duration)
+    .bind(limited)
     .execute(db)
     .await
     .context("failed to update pcap state")?;
@@ -896,6 +975,8 @@ mod tests {
             error_message: None,
             pcap_status: "idle".to_string(),
             pcap_start_time: None,
+            pcap_duration_seconds: 300,
+            pcap_size_limited: false,
             pcap_capture_id: None,
             pcap_file_path: None,
             created_at: "2026-07-13T00:00:00Z".to_string(),
@@ -916,6 +997,64 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// 验证不同实例独立计时，删除后恢复默认且不遗留大小提示。
+    #[tokio::test]
+    async fn pcap_duration_survives_reload_and_resets_on_delete() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        init(&db).await.unwrap();
+        insert_rule_and_instance(&db, "first", 8080).await;
+        insert_rule_and_instance(&db, "second", 8081).await;
+        update_pcap_state(
+            &db,
+            "first",
+            PcapState::Capturing {
+                started_at: 12,
+                duration_seconds: 1800,
+                capture_id: "abc",
+            },
+        )
+        .await
+        .unwrap();
+        init(&db).await.unwrap();
+        assert_eq!(
+            get_instance(&db, "first")
+                .await
+                .unwrap()
+                .unwrap()
+                .pcap_duration_seconds,
+            1800
+        );
+        assert_eq!(
+            get_instance(&db, "second")
+                .await
+                .unwrap()
+                .unwrap()
+                .pcap_duration_seconds,
+            300
+        );
+        let ready = update_pcap_state(
+            &db,
+            "first",
+            PcapState::Ready {
+                file_name: "pcap_first.pcap",
+                duration_seconds: 1800,
+                size_limited: true,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(ready.pcap_size_limited);
+        assert!(ready.pcap_capture_id.is_none());
+        let idle = update_pcap_state(&db, "first", PcapState::Idle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(idle.pcap_duration_seconds, 300);
+        assert!(!idle.pcap_size_limited);
+        assert!(idle.pcap_file_path.is_none());
     }
 
     #[tokio::test]

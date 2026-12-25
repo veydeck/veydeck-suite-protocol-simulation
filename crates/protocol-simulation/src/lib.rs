@@ -143,13 +143,17 @@ impl AppState {
         }
         let audit_logs = db::AuditLogWriter::start(db.clone(), config.audit_max_per_instance);
         let agent = agent::AgentClient::new(config.clone());
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             config,
             db,
             audit_logs,
             agent,
             instance_lifecycle_locks: InstanceLifecycleLocks::default(),
-        }))
+        });
+        for instance in db::list_instances(&state.db).await? {
+            routes::schedule_pcap_auto_stop(&state, &instance);
+        }
+        Ok(state)
     }
 }
 

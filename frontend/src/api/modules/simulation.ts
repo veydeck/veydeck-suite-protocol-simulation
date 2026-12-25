@@ -125,6 +125,8 @@ export interface SimInstance {
   errorMessage?: string;
   pcapStatus: "idle" | "capturing" | "ready";
   pcapStartTime?: number;
+  pcapDurationSeconds: number;
+  pcapSizeLimited: boolean;
   pcapFilePath?: string;
   createdAt: string;
   updatedAt: string;
@@ -211,6 +213,8 @@ type SuiteInstance = {
   errorMessage?: string | null;
   pcapStatus?: "idle" | "capturing" | "ready";
   pcapStartTime?: number | null;
+  pcapDurationSeconds: number;
+  pcapSizeLimited: boolean;
   pcapFilePath?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -343,6 +347,8 @@ function mapInstance(instance: SuiteInstance): SimInstance {
     errorMessage: instance.errorMessage || undefined,
     pcapStatus: instance.pcapStatus ?? "idle",
     pcapStartTime: instance.pcapStartTime ?? undefined,
+    pcapDurationSeconds: instance.pcapDurationSeconds,
+    pcapSizeLimited: instance.pcapSizeLimited,
     pcapFilePath: instance.pcapFilePath ?? undefined,
     createdAt: instance.createdAt,
     updatedAt: instance.updatedAt,
@@ -540,11 +546,16 @@ export const simulationApi = {
         }
       : fail(res);
   },
-  async startCapture(instanceId: string): Promise<ApiEnvelope<SimInstance>> {
+  async startCapture(
+    instanceId: string,
+    durationSeconds: number,
+  ): Promise<ApiEnvelope<SimInstance>> {
     const res = await request<SuiteInstance>(
       apiUrl(`/api/instances/${encodeURIComponent(instanceId)}/pcap/start`),
       {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ durationSeconds }),
       },
     );
     return res.success && res.data
@@ -562,7 +573,7 @@ export const simulationApi = {
       ? { success: true, data: mapInstance(res.data) }
       : fail<SimInstance>(res);
   },
-  async resetCapture(instanceId: string): Promise<ApiEnvelope<SimInstance>> {
+  async deleteCapture(instanceId: string): Promise<ApiEnvelope<SimInstance>> {
     const res = await request<SuiteInstance>(
       apiUrl(`/api/instances/${encodeURIComponent(instanceId)}/pcap`),
       {
@@ -573,13 +584,11 @@ export const simulationApi = {
       ? { success: true, data: mapInstance(res.data) }
       : fail<SimInstance>(res);
   },
-  async downloadPcap(instanceId: string): Promise<Blob> {
-    const res = await fetch(
-      apiUrl(`/api/instances/${encodeURIComponent(instanceId)}/pcap/download`),
-      { method: "POST" },
+  /** 保留套件代理下的相对路径，由原生表单提交审计所需的 POST。 */
+  pcapDownloadUrl(instanceId: string) {
+    return apiUrl(
+      "/api/instances/" + encodeURIComponent(instanceId) + "/pcap/download",
     );
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.blob();
   },
   getCallbackUrl: () => apiUrl("/internal/events"),
 };

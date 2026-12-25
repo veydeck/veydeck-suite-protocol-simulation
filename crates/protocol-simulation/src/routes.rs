@@ -31,7 +31,6 @@ use veydeck_suite_runtime::{
 
 type ApiResult<T> = Result<T, ApiError>;
 
-const PCAP_MAX_DURATION_SECS: i64 = 300;
 const RULE_PACKAGE_EXTENSION: &str = ".vprp";
 
 /// 生成协议仿真动态工作负载的可读名称主体。
@@ -379,6 +378,8 @@ async fn deploy_instance(
         error_message: None,
         pcap_status: "idle".to_string(),
         pcap_start_time: None,
+        pcap_duration_seconds: pcap::DEFAULT_DURATION,
+        pcap_size_limited: false,
         pcap_capture_id: None,
         pcap_file_path: None,
         created_at: now.clone(),
@@ -683,7 +684,6 @@ async fn undeploy_instance(
 ///
 /// Agent 列表不可用时保留本地状态，避免因短暂通信故障误判实例已停止。
 async fn reconcile_instances_with_agent(state: &AppState) -> ApiResult<Vec<Instance>> {
-    finalize_expired_pcap_captures(state).await;
     let instances = db::list_instances(&state.db).await?;
     let workloads = match state.agent.list_workloads().await {
         Ok(workloads) => workloads,
@@ -727,7 +727,12 @@ async fn start_pcap(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    options: Option<Json<pcap::CaptureOptions>>,
 ) -> ApiResult<impl IntoResponse> {
+    let duration = options.map_or(pcap::DEFAULT_DURATION, |Json(body)| body.duration_seconds);
+    if !pcap::valid_duration(duration) {
+        return Err(ApiError::bad_request("unsupported durationSeconds"));
+    }
     let operation_context = operation_context(&headers);
     let _guard = state.instance_lifecycle_locks.lock(&id).await;
     let Some(instance) = db::get_instance(&state.db, &id).await? else {
@@ -742,11 +747,16 @@ async fn start_pcap(
             data: instance,
         }));
     }
+    if instance.pcap_status == "ready" {
+        return Err(ApiError::conflict(
+            "delete the saved PCAP before starting another capture",
+        ));
+    }
     let workload_id = instance
         .workload_id
         .as_deref()
         .ok_or_else(|| ApiError::bad_request("instance workload is missing"))?;
-    let capture = match state.agent.start_pcap(workload_id).await {
+    let capture = match state.agent.start_pcap(workload_id, duration).await {
         Ok(capture) => capture,
         Err(error) => {
             emit_operation_event(
@@ -769,17 +779,31 @@ async fn start_pcap(
         }
     };
     let started_at = chrono::Utc::now().timestamp();
-    let updated = db::update_pcap_state(
+    let persisted = db::update_pcap_state(
         &state.db,
         &id,
-        "capturing",
-        Some(started_at),
-        Some(&capture.capture_id),
-        None,
+        db::PcapState::Capturing {
+            started_at,
+            duration_seconds: capture.duration_seconds,
+            capture_id: &capture.capture_id,
+        },
     )
-    .await?
-    .unwrap_or(instance);
-    schedule_pcap_auto_stop(state.clone(), id.clone(), capture.capture_id, started_at);
+    .await;
+    let updated = match persisted {
+        Ok(Some(updated)) => updated,
+        result => {
+            // 数据库未登记时撤销已启动的抓包，避免占用工作负载端点。
+            let _ = state
+                .agent
+                .stop_pcap(workload_id, &capture.capture_id)
+                .await;
+            return Err(result
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("instance disappeared"))
+                .into());
+        }
+    };
+    schedule_pcap_auto_stop(&state, &updated);
     emit_operation_event(
         &state,
         operation_event(
@@ -857,41 +881,77 @@ async fn stop_pcap(
     }))
 }
 
-/// 按抓包开始时间安排最长持续时间到期任务。
-fn schedule_pcap_auto_stop(
-    state: Arc<AppState>,
-    instance_id: String,
-    capture_id: String,
-    started_at: i64,
-) {
+/// 按持久化的开始时间恢复任务，浏览器关闭后也能及时领取超限文件。
+pub(crate) fn schedule_pcap_auto_stop(state: &Arc<AppState>, instance: &Instance) {
+    let (Some(start), Some(capture_id), Some(workload_id)) = (
+        instance.pcap_start_time,
+        instance.pcap_capture_id.clone(),
+        instance.workload_id.clone(),
+    ) else {
+        return;
+    };
+    if instance.pcap_status != "capturing" {
+        return;
+    }
+    let deadline = start.saturating_add(instance.pcap_duration_seconds);
+    let instance_id = instance.id.clone();
+    let weak = Arc::downgrade(state);
     tokio::spawn(async move {
-        let deadline = started_at.saturating_add(PCAP_MAX_DURATION_SECS);
-        let delay = deadline.saturating_sub(chrono::Utc::now().timestamp()) as u64;
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-        auto_stop_pcap(&state, &instance_id, &capture_id).await;
+        loop {
+            let remaining = deadline.saturating_sub(chrono::Utc::now().timestamp());
+            let delay = remaining.clamp(0, 5) as u64;
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            match db::get_instance(&state.db, &instance_id).await {
+                Ok(Some(current)) if current.pcap_capture_id.as_deref() == Some(&capture_id) => {}
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to read active capture");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
+            let expired = chrono::Utc::now().timestamp() >= deadline;
+            match state.agent.pcap_completed(&workload_id, &capture_id).await {
+                Ok(false) if !expired => continue,
+                Err(error)
+                    if error
+                        .downcast_ref::<AgentApiError>()
+                        .is_some_and(AgentApiError::is_not_found) =>
+                {
+                    // 领取窗口已过或 Agent 已重启，仅释放同一会话的状态。
+                    let _guard = state.instance_lifecycle_locks.lock(&instance_id).await;
+                    if let Ok(Some(current)) = db::get_instance(&state.db, &instance_id).await
+                        && current.pcap_capture_id.as_deref() == Some(&capture_id)
+                    {
+                        tracing::warn!(%instance_id, %capture_id, "Agent no longer holds capture");
+                        if db::update_pcap_state(&state.db, &instance_id, db::PcapState::Idle)
+                            .await
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(error) if !expired => {
+                    tracing::debug!(%error, "capture status unavailable");
+                    continue;
+                }
+                _ => {
+                    if auto_stop_pcap(&state, &instance_id, &capture_id).await {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     });
 }
 
-/// 扫描并尝试结束服务重启期间遗留的过期抓包。
-async fn finalize_expired_pcap_captures(state: &AppState) {
-    let Ok(instances) = db::list_instances(&state.db).await else {
-        return;
-    };
-    let deadline = chrono::Utc::now().timestamp() - PCAP_MAX_DURATION_SECS;
-    for instance in instances {
-        if instance.pcap_status == "capturing"
-            && instance
-                .pcap_start_time
-                .is_some_and(|started| started <= deadline)
-            && let Some(capture_id) = instance.pcap_capture_id.as_deref()
-        {
-            auto_stop_pcap(state, &instance.id, capture_id).await;
-        }
-    }
-}
-
-/// 在持续时间上限到达时结束匹配的抓包，并记录后台操作结果。
-async fn auto_stop_pcap(state: &AppState, instance_id: &str, capture_id: &str) {
+/// 结束匹配的抓包；临时失败时允许后台任务重试。
+async fn auto_stop_pcap(state: &AppState, instance_id: &str, capture_id: &str) -> bool {
     match finalize_pcap_capture(state, instance_id, Some(capture_id)).await {
         Ok(Some((_, true))) => {
             emit_operation_event(
@@ -914,7 +974,7 @@ async fn auto_stop_pcap(state: &AppState, instance_id: &str, capture_id: &str) {
                 instance_id,
                 capture_id,
                 %error,
-                "failed to stop pcap capture at duration limit"
+                "failed to collect completed pcap capture"
             );
             emit_operation_event(
                 state,
@@ -932,8 +992,10 @@ async fn auto_stop_pcap(state: &AppState, instance_id: &str, capture_id: &str) {
                 .expect("static operation event must be valid"),
             )
             .await;
+            return false;
         }
     }
+    true
 }
 
 /// 在实例生命周期锁内结束抓包并完成 PCAP 状态转换。
@@ -963,31 +1025,25 @@ async fn finalize_pcap_capture(
         .pcap_capture_id
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("pcap capture id is missing"))?;
-    let pcap_bytes = state.agent.stop_pcap(workload_id, capture_id).await?;
-    if pcap_bytes.len() <= 24 {
-        return Ok(Some((
-            db::update_pcap_state(&state.db, instance_id, "idle", None, None, None)
-                .await?
-                .unwrap_or(instance),
-            true,
-        )));
-    }
-
-    let pcap_dir = state.config.data_dir.join("pcap");
-    tokio::fs::create_dir_all(&pcap_dir).await?;
+    let response = state.agent.stop_pcap(workload_id, capture_id).await?;
+    let size_limited = response
+        .headers()
+        .get("x-veydeck-pcap-size-limited")
+        .is_some_and(|value| value == "true");
     let file_name = pcap::capture_file_name(instance_id);
-    tokio::fs::write(pcap_dir.join(&file_name), pcap_bytes).await?;
+    let next = if pcap::save_capture(&state.config.data_dir, &file_name, response).await? {
+        db::PcapState::Ready {
+            file_name: &file_name,
+            size_limited,
+            duration_seconds: instance.pcap_duration_seconds,
+        }
+    } else {
+        db::PcapState::Idle
+    };
     Ok(Some((
-        db::update_pcap_state(
-            &state.db,
-            instance_id,
-            "ready",
-            None,
-            None,
-            Some(&file_name),
-        )
-        .await?
-        .unwrap_or(instance),
+        db::update_pcap_state(&state.db, instance_id, next)
+            .await?
+            .unwrap_or(instance),
         true,
     )))
 }
@@ -1049,7 +1105,7 @@ async fn delete_pcap(
         .await;
         return Err(error.into());
     }
-    let updated = db::update_pcap_state(&state.db, &id, "idle", None, None, None)
+    let updated = db::update_pcap_state(&state.db, &id, db::PcapState::Idle)
         .await?
         .unwrap_or(instance);
     emit_operation_event(
@@ -1069,6 +1125,29 @@ async fn delete_pcap(
         success: true,
         data: updated,
     }))
+}
+
+/// 沿用列表中显示的规则编号，文件名仅包含受控字符和数字。
+fn capture_download_name(instance: &Instance) -> String {
+    let port = instance
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.endpoint_id == "main")
+        .or_else(|| instance.endpoints.first())
+        .map_or(0, |endpoint| endpoint.host_port);
+    let id = &instance.rule_id;
+    let digits = id
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or_default();
+    let number = digits.parse::<u64>().unwrap_or_else(|_| {
+        // 自定义规则使用 UUID，与前端 uiRuleId 的 32 位散列保持一致。
+        let hash = id.encode_utf16().fold(0u32, |hash, c| {
+            hash.wrapping_mul(31).wrapping_add(u32::from(c))
+        });
+        u64::from(1_000_000 + hash % 900_000_000)
+    });
+    format!("veydeck-{port}-{number}.pcap")
 }
 
 /// 下载指定实例已就绪的 PCAP 文件，并对成功或失败结果记录操作审计。
@@ -1114,20 +1193,26 @@ async fn download_pcap(
         .await;
         return Err(ApiError::not_found("pcap file not found"));
     };
-    let bytes = match tokio::fs::read(state.config.data_dir.join("pcap").join(file)).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            emit_capture_download_failure(
-                &state,
-                &id,
-                operation_context.as_deref(),
-                "CAPTURE_READ_FAILED",
-                "Capture file could not be read",
-            )
-            .await;
-            return Err(ApiError::not_found("pcap file not found"));
-        }
-    };
+    let file =
+        match tokio::fs::File::open(pcap::capture_file_path(&state.config.data_dir, file)?).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                emit_capture_download_failure(
+                    &state,
+                    &id,
+                    operation_context.as_deref(),
+                    "CAPTURE_READ_FAILED",
+                    "Capture file could not be read",
+                )
+                .await;
+                return Err(ApiError::not_found("pcap file not found"));
+            }
+        };
+    let length = file.metadata().await.map_err(anyhow::Error::from)?.len();
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        capture_download_name(&instance)
+    );
     emit_operation_event(
         &state,
         operation_event(
@@ -1144,9 +1229,14 @@ async fn download_pcap(
     Ok((
         [
             ("content-type", "application/vnd.tcpdump.pcap"),
-            ("content-disposition", "attachment"),
+            ("content-disposition", disposition.as_str()),
+            ("content-length", &length.to_string()),
+            ("cache-control", "no-store"),
         ],
-        bytes,
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+            file,
+            pcap::BUFFER_BYTES,
+        )),
     )
         .into_response())
 }
@@ -1513,10 +1603,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn expired_capture_task_ignores_an_already_deleted_instance() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let state = AppState::initialize(crate::Config {
+    /// 隔离测试用的套件数据卷和本地 Runtime 描述。
+    fn test_capture_config(data_dir: &tempfile::TempDir) -> crate::Config {
+        crate::Config {
             http_port: 8080,
             data_dir: data_dir.path().to_path_buf(),
             frontend_dir: data_dir.path().to_path_buf(),
@@ -1528,10 +1617,201 @@ mod tests {
             callback_server_name: String::new(),
             event_callback_url: protocol_simulation_common::DEFAULT_EVENT_CALLBACK_URL.to_string(),
             audit_max_per_instance: 10_000,
+        }
+    }
+
+    /// 为采集和下载测试创建一个无真实工作负载的实例。
+    async fn seed_capture_instance(state: &AppState) {
+        sqlx::query("INSERT INTO rules (id,name,protocol,default_port,config_json) VALUES ('r1','test','http',80,'{}')")
+            .execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO instances (id, rule_id,rule_name,protocol,callback_token,status,workload_id) VALUES ('i1','r1','test','http','test','running','w1')")
+            .execute(&state.db).await.unwrap();
+    }
+
+    /// 在回环接口上分块生成、落盘并经下载路由回读满额文件。
+    #[tokio::test]
+    #[ignore = "需要 512 MiB 临时磁盘空间"]
+    async fn stream_512_mib_capture_through_storage_and_download() {
+        use tokio::io::AsyncReadExt;
+        const SIZE: u64 = 536_870_912;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(test_capture_config(&dir))
+            .await
+            .unwrap();
+        seed_capture_instance(&state).await;
+        let app = router(state.clone()).route(
+            "/synthetic",
+            get(|| async {
+                let stream = tokio_util::io::ReaderStream::with_capacity(
+                    tokio::io::repeat(42).take(SIZE),
+                    pcap::BUFFER_BYTES,
+                );
+                (
+                    [("content-length", SIZE.to_string())],
+                    axum::body::Body::from_stream(stream),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("{base}/synthetic"))
+            .send()
+            .await
+            .unwrap();
+        let name = pcap::capture_file_name("i1");
+        assert!(
+            pcap::save_capture(dir.path(), &name, response)
+                .await
+                .unwrap()
+        );
+        db::update_pcap_state(
+            &state.db,
+            "i1",
+            db::PcapState::Ready {
+                file_name: &name,
+                size_limited: true,
+                duration_seconds: 300,
+            },
+        )
+        .await
+        .unwrap();
+        let mut download = client
+            .post(format!("{base}/api/instances/i1/pcap/download"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(download.content_length(), Some(SIZE));
+        let mut received = 0;
+        while let Some(chunk) = download.chunk().await.unwrap() {
+            assert!(chunk.iter().all(|byte| *byte == 42));
+            received += chunk.len() as u64;
+        }
+        assert_eq!(received, SIZE);
+        server.abort();
+    }
+
+    /// 通过模拟的本地 Agent 验证时长传递、服务重启和提前领取，不监听外部网络。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_recovers_and_collects_a_size_limited_file_after_restart() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_capture_config(&dir);
+        let socket = dir.path().join("agent.sock");
+        let token = dir.path().join("token");
+        tokio::fs::write(&token, b"test").await.unwrap();
+        let descriptor = json!({
+            "schemaVersion":1, "platformVersion":"0.1.0-alpha.9",
+            "suiteId":config.suite_id,"instanceId":config.suite_instance_id,
+            "endpoint":{"kind":"unix","socketPath":socket,"baseUrl":"http://local"},
+            "credential":{"tokenPath":token},"capabilities":["captures.manage"]
+        });
+        tokio::fs::write(&config.agent_runtime_path, descriptor.to_string())
+            .await
+            .unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let path = "/api/v1/agent/suite-runtime/workloads/w1/captures";
+        let app = Router::new()
+            .route(
+                path,
+                post(|Json(request): Json<serde_json::Value>| async move {
+                    assert_eq!(request, json!({"durationSeconds":1800}));
+                    Json(json!({"captureId":"cap1","durationSeconds":1800}))
+                }),
+            )
+            .route(
+                &format!("{path}/cap1"),
+                get(|| async { Json(json!({"completed":true})) }),
+            )
+            .route(
+                &format!("{path}/cap1/finish"),
+                post(|| async { ([("x-veydeck-pcap-size-limited", "true")], vec![0u8; 44]) }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = AppState::initialize(config.clone()).await.unwrap();
+        seed_capture_instance(&state).await;
+        let start = |duration_seconds| {
+            start_pcap(
+                State(state.clone()),
+                HeaderMap::new(),
+                Path("i1".into()),
+                Some(Json(pcap::CaptureOptions { duration_seconds })),
+            )
+        };
+        assert!(start(1801).await.is_err());
+        let _ = start(1800).await.unwrap();
+        let _ = start(60).await.unwrap();
+        let active = db::get_instance(&state.db, "i1").await.unwrap().unwrap();
+        assert_eq!(active.pcap_duration_seconds, 1800);
+        assert_eq!(active.pcap_capture_id.as_deref(), Some("cap1"));
+        assert!(
+            !finalize_pcap_capture(&state, "i1", Some("stale"))
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+        );
+        drop(state);
+        let state = AppState::initialize(config).await.unwrap();
+        let saved = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let row = db::get_instance(&state.db, "i1").await.unwrap().unwrap();
+                if row.pcap_status == "ready" {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         })
         .await
         .unwrap();
+        assert!(saved.pcap_size_limited);
+        assert_eq!(saved.pcap_duration_seconds, 1800);
+        let file = dir.path().join("pcap").join(saved.pcap_file_path.unwrap());
+        assert_eq!(tokio::fs::metadata(&file).await.unwrap().len(), 44);
+        let download = download_pcap(State(state.clone()), HeaderMap::new(), Path("i1".into()))
+            .await
+            .unwrap();
+        assert_eq!(download.headers()["content-length"], "44");
+        assert_eq!(download.headers()["cache-control"], "no-store");
+        assert_eq!(
+            download.headers()["content-disposition"],
+            "attachment; filename=\"veydeck-0-1.pcap\""
+        );
+        assert_eq!(
+            axum::body::to_bytes(download.into_body(), 44)
+                .await
+                .unwrap()
+                .len(),
+            44
+        );
+        let _ = delete_pcap(State(state.clone()), HeaderMap::new(), Path("i1".into()))
+            .await
+            .unwrap();
+        assert!(!file.exists());
+        assert_eq!(
+            db::get_instance(&state.db, "i1")
+                .await
+                .unwrap()
+                .unwrap()
+                .pcap_duration_seconds,
+            300
+        );
+        server.abort();
+    }
 
+    #[tokio::test]
+    async fn expired_capture_task_ignores_an_already_deleted_instance() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(test_capture_config(&data_dir))
+            .await
+            .unwrap();
         let result = finalize_pcap_capture(&state, "missing-instance", Some("capture-1"))
             .await
             .unwrap();

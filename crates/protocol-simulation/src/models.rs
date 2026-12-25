@@ -48,6 +48,8 @@ pub struct Instance {
     pub error_message: Option<String>,
     pub pcap_status: String,
     pub pcap_start_time: Option<i64>,
+    pub pcap_duration_seconds: i64,
+    pub pcap_size_limited: bool,
     pub pcap_capture_id: Option<String>,
     pub pcap_file_path: Option<String>,
     pub created_at: String,

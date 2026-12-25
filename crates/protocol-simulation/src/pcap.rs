@@ -1,7 +1,82 @@
+//! 实例抓包的时长约束、限量写入和受管文件清理。
 use anyhow::{Context, bail};
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
+
+pub const DEFAULT_DURATION: i64 = 300;
+const MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub const BUFFER_BYTES: usize = 128 * 1024;
+pub const AGENT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 开始取证仅接受与 Agent 一致的预设值。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureOptions {
+    #[serde(default = "default_duration")]
+    pub duration_seconds: i64,
+}
+
+/// 未传入时长时使用五分钟。
+fn default_duration() -> i64 {
+    DEFAULT_DURATION
+}
+
+/// 对齐表单七档时长，其他输入不做隐式取整或截断。
+pub fn valid_duration(seconds: i64) -> bool {
+    matches!(seconds, 30 | 60 | 180 | 300 | 600 | 900 | 1800)
+}
+
+/// 只有完整落盘的有效文件才能转为就绪。空包不创建文件。
+pub async fn save_capture(
+    data_dir: &Path,
+    file_name: &str,
+    mut response: reqwest::Response,
+) -> anyhow::Result<bool> {
+    let path = capture_file_path(data_dir, file_name)?;
+    let expected = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .context("missing PCAP length")?
+        .to_str()?
+        .parse::<u64>()?;
+    if expected > MAX_BYTES {
+        bail!("PCAP exceeds 512 MiB limit");
+    }
+    if expected <= 24 {
+        return Ok(false);
+    }
+    tokio::fs::create_dir_all(data_dir.join("pcap")).await?;
+    let mut file =
+        tokio::io::BufWriter::with_capacity(BUFFER_BYTES, tokio::fs::File::create(&path).await?);
+    let result: anyhow::Result<()> = async {
+        let mut written = 0;
+        // 只限制等待下一块数据的时间，持续有进度的慢速传输可以超过一分钟。
+        while let Some(chunk) = tokio::time::timeout(AGENT_IDLE_TIMEOUT, response.chunk())
+            .await
+            .context("timed out waiting for PCAP data")??
+        {
+            written += chunk.len() as u64;
+            if written > expected {
+                bail!("invalid PCAP response length");
+            }
+            file.write_all(&chunk).await?;
+        }
+        if written != expected {
+            bail!("incomplete PCAP response");
+        }
+        file.flush().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        drop(file);
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(error);
+    }
+    Ok(true)
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct OrphanCleanupReport {
@@ -65,7 +140,7 @@ pub async fn cleanup_orphaned_capture_files(
     Ok(report)
 }
 
-fn capture_file_path(data_dir: &Path, file_name: &str) -> anyhow::Result<PathBuf> {
+pub fn capture_file_path(data_dir: &Path, file_name: &str) -> anyhow::Result<PathBuf> {
     if !is_managed_capture_file(file_name)
         || Path::new(file_name)
             .file_name()
@@ -93,6 +168,63 @@ fn is_managed_capture_file(file_name: &str) -> bool {
 mod tests {
     use super::{capture_file_name, cleanup_orphaned_capture_files, remove_capture_file};
     use std::collections::HashSet;
+
+    /// 套件入口仅允许七档预设，并保留五分钟默认值。
+    #[test]
+    fn validates_capture_presets() {
+        let options: super::CaptureOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(options.duration_seconds, 300);
+        for seconds in [30, 60, 180, 300, 600, 900, 1800] {
+            assert!(super::valid_duration(seconds));
+        }
+        for seconds in [-1, 0, 29, 31, 1801] {
+            assert!(!super::valid_duration(seconds));
+        }
+        assert!(
+            serde_json::from_str::<super::CaptureOptions>(r#"{"durationSeconds": 1.5}"#).is_err()
+        );
+    }
+
+    /// 空包、超限和截断的响应不能留下可下载的成品。
+    #[tokio::test]
+    async fn save_rejects_invalid_lengths_without_leaving_partial_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "pcap_test.pcap";
+        assert_eq!(super::MAX_BYTES, 536_870_912);
+        for (len, actual) in [(24, 24), (45, 44), (43, 44), (536_870_913, 24)] {
+            let response = axum::http::Response::builder()
+                .header("content-length", len)
+                .body(vec![0u8; actual])
+                .unwrap();
+            let result = super::save_capture(dir.path(), name, response.into()).await;
+            if len == 24 {
+                assert!(!result.unwrap());
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(!dir.path().join("pcap").join(name).exists());
+        }
+    }
+
+    /// 模拟 Agent 发出首块后一直停滞，确认超时会删除已经创建的文件。
+    #[tokio::test(start_paused = true)]
+    async fn stalled_capture_removes_partial_file() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(&[42; 32]).await.unwrap();
+        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(reader));
+        let response = axum::http::Response::builder()
+            .header("content-length", 64)
+            .body(body)
+            .unwrap();
+        let name = "pcap_stalled.pcap";
+        let error = super::save_capture(dir.path(), name, response.into())
+            .await
+            .unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert!(!dir.path().join("pcap").join(name).exists());
+    }
 
     #[tokio::test]
     async fn orphan_cleanup_only_removes_unreferenced_managed_files() {
