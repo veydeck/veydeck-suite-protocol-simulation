@@ -58,6 +58,35 @@ Veydeck 会把 `/run/veydeck-agent/runtime.json` 及实例令牌以只读方式�
 
 套件后端通过 Suite Runtime SDK 使用 `operation-logs.write` 能力记录规则、仿真实例和抓包生命周期；查询、进度和内部引擎事件不进入平台操作日志。
 
+## HTTP 自定义响应头
+
+在新建 HTTP 规则的引导表单中添加全局响应头，或在某条路由中设置单独的响应头。规则详情分别列出这两组配置。高级 JSON 的等价示例如下。
+
+```json
+{
+  "server_header": "Example",
+  "headers": {
+    "Content-Type": "text/plain",
+    "X-Environment": "demo"
+  },
+  "exploit_paths": [
+    {
+      "path": "/status",
+      "trigger_method": "GET",
+      "response_status": 200,
+      "response_headers": { "content-type": "application/json" },
+      "response_body": "{}"
+    }
+  ]
+}
+```
+
+默认页面返回 `text/plain`。请求 `GET /status` 时，路由将内容类型覆盖为 `application/json`，同时继承 `X-Environment`。内置认证响应保留自身设置的内容类型、缓存策略、认证挑战和会话等字段，其余字段继承全局配置。
+
+- 全局和每条路由各支持最多 128 个响应头。名称不区分大小写，同组内不能重复。值为单行字符串，可以为空，不可包含控制字符。
+- `Server` 使用独立的 `server_header` 字段。不能自定义 `Content-Length`、`Transfer-Encoding`、`Connection`、`Keep-Alive`、`Proxy-Connection`、`TE`、`Trailer` 和 `Upgrade`。
+- 若高级 JSON 包含引导表单无法表示的字段，切换时会提示并保留 JSON 草稿。
+
 ## 协议识别验收
 
 服务识别与客户端复测见 [协议服务识别与认证验收规范](docs/protocol-discovery.md)。设计与跨仓库契约见 [Veydeck 文档仓库](https://github.com/veydeck/veydeck-docs#协议仿真文档)。

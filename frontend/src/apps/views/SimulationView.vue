@@ -35,6 +35,15 @@ import {
   registerConfirmationHandler,
   useConfirmationModalStore,
 } from "@/stores/confirmation-modal";
+import HttpHeadersEditor from "./simulation/HttpHeadersEditor.vue";
+import {
+  buildHeaders,
+  checkServer,
+  HttpFormError,
+  readHttpConfig,
+  toHttpForm,
+  type HeaderRow,
+} from "./simulation/http-headers";
 import SimulationRuleDetailDialog from "./simulation/SimulationRuleDetailDialog.vue";
 import InstanceAuditDialog from "./simulation/InstanceAuditDialog.vue";
 
@@ -988,6 +997,7 @@ interface ExploitPathForm {
   path: string;
   triggerMethod: string;
   responseStatus: string;
+  responseHeaders: HeaderRow[];
   responseBody: string;
 }
 
@@ -1017,6 +1027,7 @@ interface MailMessageForm {
 
 /** 动态添加/删除的蜜罐特定触发蜜饵路径及其静态伪装响应内容数据模型 */
 const exploitPaths = ref<ExploitPathForm[]>([]);
+const httpHeaders = ref<HeaderRow[]>([]);
 const redisKeys = ref<KeyValueForm[]>([]);
 const commandResponses = ref<CommandResponseForm[]>([]);
 const credentials = ref<CredentialForm[]>([]);
@@ -1155,6 +1166,7 @@ const resetProtocolSpecificForm = (protocol: SimulationProtocol) => {
     security_types: protocol === "vnc" ? "none" : "",
   };
   exploitPaths.value = [];
+  httpHeaders.value = [];
   redisKeys.value =
     protocol === "dns"
       ? [{ key: "dns.veydeck.local", value: "192.0.2.53" }]
@@ -1222,17 +1234,46 @@ const openNewRuleDialog = () => {
   isRuleDialogOpen.value = true;
 };
 
+/** 响应头错误只展示配置位置和原因，不回显字段值。 */
+function reportConfigError(error: unknown) {
+  notificationStore.error(
+    error instanceof HttpFormError
+      ? error.field + " · " + t("app.simulation.rules.headers." + error.message)
+      : t("app.simulation.rules.messages.invalidJson"),
+  );
+}
+
+/** 先完整解析 HTTP 草稿再替换表单，失败时保留当前模式和输入。 */
 const setRuleEditorMode = (mode: "guided" | "json") => {
-  if (mode === "json" && ruleEditorMode.value !== "json") {
-    advancedRuleJson.value = JSON.stringify(buildRuleConfig(), null, 2);
+  if (ruleEditorMode.value === mode) return;
+  try {
+    if (mode === "json") {
+      advancedRuleJson.value = JSON.stringify(buildRuleConfig(), null, 2);
+    } else if (isHttpRuleForm.value) {
+      const form = toHttpForm(
+        JSON.parse(advancedRuleJson.value),
+        methodOptions.value.map((item) => item.value),
+      );
+      ruleForm.value.serverHeader = form.serverHeader;
+      ruleForm.value.html = form.html;
+      httpHeaders.value = form.headers;
+      exploitPaths.value = form.paths;
+      credentials.value = form.credentials;
+    }
+    ruleEditorMode.value = mode;
+  } catch (error) {
+    reportConfigError(error);
   }
-  ruleEditorMode.value = mode;
 };
 
 watch(
   () => ruleForm.value.protocol,
-  (protocol) => {
+  (protocol, previous) => {
     resetProtocolSpecificForm(protocol);
+    if (protocol === "http" || previous === "http") {
+      ruleEditorMode.value = "guided";
+      advancedRuleJson.value = "{}";
+    }
   },
 );
 
@@ -1244,6 +1285,7 @@ const addExploitPath = () => {
     path: "",
     triggerMethod: "ANY",
     responseStatus: "200",
+    responseHeaders: [],
     responseBody: "",
   });
 };
@@ -1339,11 +1381,20 @@ const buildMailMessagesConfig = () =>
 const buildRuleConfig = () => {
   const protocol = ruleForm.value.protocol;
   if (protocol === "http") {
+    checkServer(ruleForm.value.serverHeader || undefined);
     return {
+      headers: buildHeaders(
+        httpHeaders.value,
+        t("app.simulation.rules.headers.global"),
+      ),
       credentials: buildCredentialsConfig(),
       server_header: ruleForm.value.serverHeader || undefined,
       html: ruleForm.value.html || undefined,
-      exploit_paths: exploitPaths.value.map((ep) => ({
+      exploit_paths: exploitPaths.value.map((ep, index) => ({
+        response_headers: buildHeaders(
+          ep.responseHeaders,
+          t("app.simulation.rules.headers.route") + " #" + (index + 1),
+        ),
         path: ep.path,
         trigger_method: ep.triggerMethod === "ANY" ? null : ep.triggerMethod,
         response_status: parseInt(ep.responseStatus, 10) || 200,
@@ -1540,8 +1591,10 @@ const handleCreateRule = async () => {
         ruleEditorMode.value === "json"
           ? JSON.parse(advancedRuleJson.value)
           : buildRuleConfig();
-    } catch {
-      notificationStore.error(t("app.simulation.rules.messages.invalidJson"));
+      if (ruleEditorMode.value === "json" && isHttpRuleForm.value)
+        readHttpConfig(config);
+    } catch (error) {
+      reportConfigError(error);
       return;
     }
     const res = await simulationApi.createRule({
@@ -2448,6 +2501,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
                   <VeyButton
                     type="secondary"
                     size="small"
+                    data-ui="rule-details"
                     @click="openDetailDrawer(row)"
                   >
                     {{ t("common.details") }}
@@ -2702,6 +2756,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
           <div class="form-group">
             <label>{{ t("app.simulation.rules.fields.name") }}</label>
             <VeyInput
+              data-ui="rule-name"
               v-model="ruleForm.name"
               :placeholder="ruleNamePlaceholder"
             />
@@ -2763,7 +2818,10 @@ const handleDownloadPcap = async (row: SimInstance) => {
               "
             />
           </div>
-          <div v-if="isHttpRuleForm" class="form-group">
+          <div
+            v-if="isHttpRuleForm && ruleEditorMode === 'guided'"
+            class="form-group"
+          >
             <label>{{ t("app.simulation.rules.fields.serverHeader") }}</label>
             <VeyInput
               v-model="ruleForm.serverHeader"
@@ -2772,7 +2830,10 @@ const handleDownloadPcap = async (row: SimInstance) => {
               "
             />
           </div>
-          <div v-if="isHttpRuleForm" class="form-group">
+          <div
+            v-if="isHttpRuleForm && ruleEditorMode === 'guided'"
+            class="form-group"
+          >
             <label>{{ t("app.simulation.rules.fields.html") }}</label>
             <textarea
               v-model="ruleForm.html"
@@ -2837,6 +2898,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
               <VeyButton
                 :type="ruleEditorMode === 'guided' ? 'primary' : 'secondary'"
                 size="small"
+                data-ui="rule-guided"
                 @click="setRuleEditorMode('guided')"
               >
                 {{ t("app.simulation.rules.editor.guided") }}
@@ -2844,6 +2906,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
               <VeyButton
                 :type="ruleEditorMode === 'json' ? 'primary' : 'secondary'"
                 size="small"
+                data-ui="rule-json"
                 @click="setRuleEditorMode('json')"
               >
                 {{ t("app.simulation.rules.editor.json") }}
@@ -2852,6 +2915,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
           </div>
           <div v-if="ruleEditorMode === 'json'" class="form-group">
             <textarea
+              data-ui="rule-json-input"
               v-model="advancedRuleJson"
               class="textarea-input"
               rows="14"
@@ -2863,6 +2927,13 @@ const handleDownloadPcap = async (row: SimInstance) => {
           </p>
         </div>
 
+        <div
+          v-if="ruleEditorMode === 'guided' && isHttpRuleForm"
+          class="section-card card-box"
+        >
+          <HttpHeadersEditor v-model="httpHeaders" scope="global" />
+        </div>
+
         <!-- 漏洞路由添加 -->
         <div
           v-if="ruleEditorMode === 'guided' && isHttpRuleForm"
@@ -2870,7 +2941,12 @@ const handleDownloadPcap = async (row: SimInstance) => {
         >
           <div class="drawer-card-header" data-slot="header">
             <h4>{{ t("app.simulation.rules.exploitPaths.title") }}</h4>
-            <VeyButton type="secondary" size="small" @click="addExploitPath">
+            <VeyButton
+              type="secondary"
+              size="small"
+              data-ui="add-http-route"
+              @click="addExploitPath"
+            >
               + {{ t("app.simulation.rules.exploitPaths.addBtn") }}
             </VeyButton>
           </div>
@@ -2898,6 +2974,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
               <div class="form-group">
                 <label>{{ t("app.simulation.rules.exploitPaths.path") }}</label>
                 <VeyInput
+                  data-ui="http-route-path"
                   v-model="ep.path"
                   :placeholder="
                     t('app.simulation.rules.exploitPaths.pathPlaceholder')
@@ -2926,6 +3003,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
                   />
                 </div>
               </div>
+              <HttpHeadersEditor v-model="ep.responseHeaders" scope="route" />
               <div class="form-group">
                 <label>{{ t("app.simulation.rules.exploitPaths.body") }}</label>
                 <textarea
@@ -3224,6 +3302,7 @@ const handleDownloadPcap = async (row: SimInstance) => {
             type="primary"
             :loading="isCreatingRule"
             :disabled="isCreatingRule"
+            data-ui="submit-rule"
             @click="handleCreateRule"
           >
             {{ t("common.create") }}

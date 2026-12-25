@@ -2356,6 +2356,7 @@ dependencies = [
 name = "protocol-simulation-common"
 version = "0.1.0-alpha.5"
 dependencies = [
+ "http",
  "serde",
  "serde_json",
 ]

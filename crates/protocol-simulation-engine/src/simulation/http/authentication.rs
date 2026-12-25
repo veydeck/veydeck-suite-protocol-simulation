@@ -349,6 +349,7 @@ mod tests {
             node_id: "local".into(),
             callback_url: "http://127.0.0.1:1/events".into(),
             port: 80,
+            headers: SimHttpConfig::default().response_headers().unwrap(),
             config: SimHttpConfig {
                 credentials: Some(vec![Credential {
                     username: "admin".into(),

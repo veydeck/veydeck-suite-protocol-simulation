@@ -3,7 +3,9 @@
 //! API 服务和仿真引擎分别发布镜像，本 crate 用于沉淀两者共享的规则、事件和协议模型。
 
 mod authentication;
+mod http_headers;
 pub use authentication::*;
+pub use http_headers::HttpResponseHeaders;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -193,6 +195,7 @@ pub fn protocol_descriptor(protocol: ProtocolId) -> ProtocolDescriptor {
     let fields = match protocol {
         ProtocolId::Http => vec![
             field("server_header", "serverHeader", "text", false, false),
+            field("headers", "responseHeaders", "key_value", false, false),
             field("credentials", "credentials", "credentials", false, true),
         ],
         ProtocolId::Redis => vec![
@@ -756,6 +759,7 @@ pub fn validate_behavior(protocol: ProtocolId, value: Value) -> Result<Value, se
     }
     if protocol == ProtocolId::Http {
         let config: SimHttpConfig = serde_json::from_value(value.clone())?;
+        config.response_headers()?;
         for credential in config.credentials.as_deref().unwrap_or_default() {
             if credential.username.is_empty()
                 || credential.username.len() > 1024

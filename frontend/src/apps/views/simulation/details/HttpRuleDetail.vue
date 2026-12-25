@@ -15,8 +15,29 @@ const emit = defineEmits<{
 
 const { t } = useI18n();
 
-const exploitPaths = computed(
-  () => (props.config?.exploit_paths as Array<Record<string, unknown>>) || [],
+/** 详情按原始拼写展示配置，只渲染纯文本。 */
+function entries(value: unknown) {
+  return Object.entries((value ?? {}) as Record<string, string>);
+}
+
+const globalHeaders = computed(() => entries(props.config?.headers));
+const exploitPaths = computed(() => {
+  const paths =
+    (props.config?.exploit_paths as Array<{
+      path: string;
+      trigger_method?: string;
+      response_status: number;
+      response_headers?: Record<string, string>;
+    }>) ?? [];
+  return paths.map((route) => ({
+    ...route,
+    headers: entries(route.response_headers),
+  }));
+});
+const showHeaders = computed(
+  () =>
+    globalHeaders.value.length > 0 ||
+    exploitPaths.value.some((route) => route.headers.length),
 );
 const html = computed(() => resolveHttpPreviewHtml(props.config?.html));
 
@@ -33,6 +54,21 @@ const handlePreview = () => {
     :config="config"
     data-ui="http-credentials-detail"
   />
+  <div
+    v-if="globalHeaders.length"
+    class="section-card"
+    data-ui="http-global-detail"
+  >
+    <h4>{{ t("app.simulation.rules.headers.global") }}</h4>
+    <div
+      v-for="[name, value] in globalHeaders"
+      :key="name"
+      class="header-field"
+    >
+      <strong>{{ name }}</strong
+      >: {{ value || '""' }}
+    </div>
+  </div>
   <div class="section-card">
     <h4>{{ t("app.simulation.rules.exploitPaths.interceptRoutes") }}</h4>
     <div class="table-scroll-container">
@@ -63,6 +99,15 @@ const handlePreview = () => {
             width: 100,
             align: 'center',
           },
+          ...(showHeaders
+            ? [
+                {
+                  label: t('app.simulation.rules.headers.route'),
+                  minWidth: 190,
+                  slot: 'headers',
+                },
+              ]
+            : []),
         ]"
         border
       >
@@ -74,6 +119,23 @@ const handlePreview = () => {
             row.trigger_method || "ANY"
           }}</VeyTag>
         </template>
+        <template #headers="{ row }">
+          <div data-ui="http-route-detail">
+            <div
+              v-for="[name, value] in row.headers"
+              :key="name"
+              class="header-field"
+            >
+              <strong>{{ name }}</strong
+              >: {{ value || '""' }}
+            </div>
+            <span v-if="!row.headers.length">{{
+              globalHeaders.length
+                ? t("app.simulation.rules.headers.inherited")
+                : "—"
+            }}</span>
+          </div>
+        </template>
         <template #empty>
           <div class="empty-placeholder">
             {{ t("app.simulation.rules.exploitPaths.noRoutes") }}
@@ -81,6 +143,9 @@ const handlePreview = () => {
         </template>
       </VeyTable>
     </div>
+    <p v-if="globalHeaders.length && exploitPaths.length" class="header-hint">
+      {{ t("app.simulation.rules.headers.routeHint") }}
+    </p>
   </div>
 
   <div class="section-card">
@@ -169,5 +234,17 @@ const handlePreview = () => {
   color: var(--vdl-text-secondary);
   white-space: pre-wrap;
   word-break: break-all;
+}
+.header-field {
+  font-size: 13px;
+  line-height: 1.6;
+  font-family: var(--vdl-font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.header-hint {
+  font-size: 12px;
+  margin: var(--vdl-space-2) 0 0;
+  color: var(--vdl-text-secondary);
 }
 </style>

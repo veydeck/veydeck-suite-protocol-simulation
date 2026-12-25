@@ -1,4 +1,4 @@
-/** 仅使用离线构建产物和模拟读取响应，验证列表、通知与语言。 */
+/** 仅使用离线构建产物和模拟 API 响应，验证列表、通知与语言。 */
 import { chromium, expect } from "@playwright/test";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -17,6 +17,7 @@ async function check(browser, locale, colorScheme, width, height) {
     failed = true,
     ruleRequests = 0,
     auditFailed = false;
+  const rules = [];
   const row = {
     id: "demo",
     ruleId: "sample",
@@ -30,6 +31,26 @@ async function check(browser, locale, colorScheme, width, height) {
   const ui = (name) => page.locator('[data-ui="' + name + '"]');
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
+    if (
+      url.origin === "https://suite.invalid" &&
+      url.pathname === "/api/rules" &&
+      route.request().method() === "POST"
+    ) {
+      const { name, protocol, defaultPort, configJson } = route
+        .request()
+        .postDataJSON();
+      const saved = {
+        id: "rule-test-" + rules.length,
+        name,
+        protocol,
+        defaultPort,
+        configJson: JSON.stringify({ behavior: configJson }),
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      };
+      rules.push(saved);
+      return route.fulfill({ json: { success: true, data: saved } });
+    }
     if (
       url.origin !== "https://suite.invalid" ||
       route.request().method() !== "GET"
@@ -49,11 +70,34 @@ async function check(browser, locale, colorScheme, width, height) {
     if (uri === "/api/instances") return failed ? fail() : ok([row]);
     if (uri === "/api/rules") {
       ruleRequests++;
-      return ok([]);
+      return ok(rules);
     }
     if (uri === "/api/rule-package/current")
       return packageFailed ? fail() : ok(null);
-    if (uri === "/api/capabilities") return ok([]);
+    if (uri === "/api/capabilities")
+      return ok({
+        schemaVersion: 1,
+        protocols: [
+          {
+            protocol: "http",
+            endpoints: [{ id: "main", defaultHostPort: 8080 }],
+            fields: [
+              { path: "server_header", labelKey: "serverHeader", kind: "text" },
+              {
+                path: "headers",
+                labelKey: "responseHeaders",
+                kind: "key_value",
+              },
+              {
+                path: "credentials",
+                labelKey: "credentials",
+                kind: "credentials",
+              },
+            ],
+            eventTypes: [],
+          },
+        ],
+      });
     if (uri === "/api/instances/demo/audit-logs")
       return auditFailed
         ? fail()
@@ -119,8 +163,132 @@ async function check(browser, locale, colorScheme, width, height) {
   packageFailed = false;
   await ui("retry-list").click();
   await expect(ui("rule-package-upload")).toBeEnabled();
+  await checkHttpHeaders(page, ui, rules, en);
   assert.deepEqual(errors, []);
   await page.close();
+}
+
+/** 检查表单与高级模式互转、错误拦截、提交字段和详情显示。 */
+async function checkHttpHeaders(page, ui, rules, en) {
+  const input = (name) =>
+    page.locator(
+      'input[data-ui="' + name + '"], [data-ui="' + name + '"] input',
+    );
+  const global = ui("http-headers-global");
+  const route = ui("http-headers-route");
+  await ui("create-rule").click();
+  await input("rule-name").fill("HTTP headers");
+  await global.locator('[data-ui="add-header"]').press("Enter");
+  await input("header-name").first().fill("X-Source");
+  await input("header-value").first().fill("global");
+  await global.locator('[data-ui="add-header"]').click();
+  const name = input("header-name").nth(1);
+  for (const bad of ["bad name", "SERVER", "Content-Length", "x-source"]) {
+    await name.fill(bad);
+    await expect(global.locator('[data-ui="header-error"]')).toBeVisible();
+  }
+  await ui("submit-rule").click();
+  await expect(global).toBeVisible();
+  assert.equal(rules.length, 0);
+  await ui("remove-header").last().click();
+  await ui("add-http-route").click();
+  await input("http-route-path").fill("/test");
+  await route.locator('[data-ui="add-header"]').click();
+  await input("header-name").last().fill("x-source");
+  await input("header-value").last().fill("route");
+  await expect(ui("header-error")).toHaveCount(0);
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 460, height: 690 });
+  await input("header-value").last().fill("long-value".repeat(80));
+  for (const editor of [global, route]) {
+    await expect(editor).toBeVisible();
+    assert.ok(
+      await editor.evaluate(
+        (el) =>
+          el.scrollWidth <= el.clientWidth &&
+          el.getBoundingClientRect().right <= window.innerWidth,
+      ),
+    );
+  }
+  await input("header-value").last().fill("route");
+  await page.setViewportSize(desktop);
+  await ui("rule-json").click();
+  const json = ui("rule-json-input");
+  const draft = JSON.parse(await json.inputValue());
+  assert.deepEqual(draft.headers, { "X-Source": "global" });
+  assert.deepEqual(draft.exploit_paths[0].response_headers, {
+    "x-source": "route",
+  });
+  for (const fields of [
+    { "Bad Name": "x" },
+    { "X-Test": "bad\r\nvalue" },
+    { "X-Test": 1 },
+    { "X-Test": "a", "x-test": "b" },
+    { Connection: "close" },
+    Object.fromEntries(
+      Array.from({ length: 129 }, (_, i) => ["X-" + i, "value"]),
+    ),
+    [],
+  ]) {
+    const invalid = structuredClone(draft);
+    invalid.exploit_paths[0].response_headers = fields;
+    const raw = JSON.stringify(invalid);
+    await json.fill(raw);
+    await ui("submit-rule").click();
+    await expect(json).toHaveValue(raw);
+    assert.equal(rules.length, 0);
+  }
+  for (const raw of [
+    "{",
+    JSON.stringify({ behavior: { headers: { Server: "no" } } }),
+    JSON.stringify({ headers: { "X-Invalid": null } }),
+  ]) {
+    await json.fill(raw);
+    await ui("submit-rule").click();
+    await expect(json).toHaveValue(raw);
+    assert.equal(rules.length, 0);
+  }
+  const unsupported = JSON.stringify({ ...draft, extra: "keep" });
+  await json.fill(unsupported);
+  await ui("rule-guided").click();
+  await expect(json).toHaveValue(unsupported);
+  draft.headers["X-Empty"] = "";
+  draft.html = "<p>Test</p>";
+  draft.server_header = "demo";
+  draft.exploit_paths[0].response_headers["x-source"] = "updated";
+  draft.exploit_paths.push({
+    path: "/other",
+    trigger_method: null,
+    response_status: 200,
+    response_body: "",
+  });
+  await json.fill(JSON.stringify(draft));
+  await ui("rule-guided").click();
+  await expect(input("header-value").last()).toHaveValue("updated");
+  await expect(input("header-name").nth(1)).toHaveValue("X-Empty");
+  await ui("submit-rule").click();
+  await expect(ui("rule-details")).toBeVisible();
+  assert.equal(rules.length, 1);
+  assert.deepEqual(JSON.parse(rules[0].configJson).behavior, draft);
+  await ui("rule-details").click();
+  await expect(ui("http-global-detail")).toContainText("X-Source: global");
+  await expect(ui("http-route-detail").first()).toContainText(
+    "x-source: updated",
+  );
+  await expect(ui("http-route-detail").last()).toContainText(
+    en ? "Inherit global headers" : "继承全局",
+  );
+  await page.keyboard.press("Escape");
+  await ui("create-rule").click();
+  await expect(ui("header-row")).toHaveCount(0);
+  await input("rule-name").fill("HTTP JSON");
+  await ui("rule-json").click();
+  const direct = { headers: { "X-Test": "json" } };
+  await json.fill(JSON.stringify(direct));
+  await ui("submit-rule").click();
+  await expect(json).not.toBeVisible();
+  assert.equal(rules.length, 2);
+  assert.deepEqual(JSON.parse(rules[1].configJson).behavior, direct);
 }
 
 (async () => {
@@ -129,7 +297,7 @@ async function check(browser, locale, colorScheme, width, height) {
     await check(browser, "en-US", "dark", 960, 610);
     await check(browser, "zh-CN", "light", 1200, 750);
     console.log(
-      "PASS: 首次重试、刷新勾选、审计列表、请求去重、双主题和中英文布局",
+      "PASS: 首次重试、刷新勾选、审计列表、请求去重、双主题、中英文布局和 HTTP 响应头",
     );
   } finally {
     await browser.close();

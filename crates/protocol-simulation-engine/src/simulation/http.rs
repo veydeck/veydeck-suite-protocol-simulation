@@ -8,7 +8,7 @@ use axum::{
     Router,
     body::Body,
     extract::{ConnectInfo, Request, State},
-    http::{HeaderName, HeaderValue, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::any,
 };
@@ -29,6 +29,7 @@ struct SimulationContext {
     callback_url: String,
     port: u16,
     config: SimHttpConfig,
+    headers: protocol_simulation_common::HttpResponseHeaders,
     sessions: tokio::sync::Mutex<std::collections::HashMap<String, authentication::Session>>,
 }
 
@@ -63,7 +64,7 @@ async fn simulation_handler(
 
     // 1. 尝试匹配配置的漏洞路径规则
     if let Some(exploit_paths) = &ctx.config.exploit_paths {
-        for exp in exploit_paths {
+        for (exp, headers) in exploit_paths.iter().zip(&ctx.headers.routes) {
             let path_matches = exp.path == path;
             let method_matches = exp
                 .trigger_method
@@ -102,33 +103,8 @@ async fn simulation_handler(
                     .body(Body::from(exp.response_body.clone()))
                     .unwrap();
 
-                // 注入自定义 Header
-                if let Some(headers) = &exp.response_headers {
-                    for (k, v) in headers {
-                        if let (Ok(name), Ok(val)) = (
-                            HeaderName::from_bytes(k.as_bytes()),
-                            HeaderValue::from_str(v),
-                        ) {
-                            response.headers_mut().insert(name, val);
-                        }
-                    }
-                }
-
-                // 强制覆写 Server Banner 标头
-                {
-                    let server = ctx
-                        .config
-                        .server_header
-                        .as_deref()
-                        .unwrap_or("nginx/1.24.0");
-                    let parsed = HeaderValue::from_str(server);
-                    if let Ok(val) = parsed {
-                        response
-                            .headers_mut()
-                            .insert(axum::http::header::SERVER, val);
-                    }
-                }
-
+                response.headers_mut().extend(ctx.headers.global.clone());
+                response.headers_mut().extend(headers.clone());
                 return response;
             }
         }
@@ -153,26 +129,12 @@ async fn simulation_handler(
     report_sim_log_async(ctx.callback_url.clone(), draft);
 
     if let Some(mut response) = authentication::handle(&ctx, addr, &connection, &mut req).await {
-        if let Some(headers) = &ctx.config.headers {
-            for (key, value) in headers {
-                if let (Ok(key), Ok(value)) = (
-                    HeaderName::from_bytes(key.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) && !response.headers().contains_key(&key)
-                {
-                    response.headers_mut().insert(key, value);
-                }
-            }
-        }
-        if let Ok(value) = HeaderValue::from_str(
-            ctx.config
-                .server_header
-                .as_deref()
-                .unwrap_or("nginx/1.24.0"),
-        ) {
+        // 认证流程自身设置的挑战、缓存和会话字段优先。
+        for (name, value) in &ctx.headers.global {
             response
                 .headers_mut()
-                .insert(axum::http::header::SERVER, value);
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
         }
         return response;
     }
@@ -189,33 +151,7 @@ async fn simulation_handler(
         .body(Body::from(body_content))
         .unwrap();
 
-    // 注入自定义 Header
-    if let Some(headers) = &ctx.config.headers {
-        for (k, v) in headers {
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                response.headers_mut().insert(name, val);
-            }
-        }
-    }
-
-    // 强制覆写 Server Banner 标头
-    {
-        let server = ctx
-            .config
-            .server_header
-            .as_deref()
-            .unwrap_or("nginx/1.24.0");
-        let parsed = HeaderValue::from_str(server);
-        if let Ok(val) = parsed {
-            response
-                .headers_mut()
-                .insert(axum::http::header::SERVER, val);
-        }
-    }
-
+    response.headers_mut().extend(ctx.headers.global.clone());
     response
 }
 
@@ -236,6 +172,7 @@ pub async fn start_http_simulation(
         node_id,
         callback_url,
         port,
+        headers: config.response_headers()?,
         config,
         sessions: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     });
@@ -295,4 +232,69 @@ pub async fn start_http_simulation(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 路由仅覆盖同名字段，不能污染后续响应或改写内置认证响应。
+    #[tokio::test]
+    async fn merges_http_headers_by_response_kind() {
+        let config: SimHttpConfig = serde_json::from_value(serde_json::json!({
+            "server_header": "test-service",
+            "headers": {"X-Shared":"global", "Content-Type":"text/plain", "CACHE-Control":"public", "WWW-Authenticate":"test"},
+            "exploit_paths":[
+                {"path":"/custom","response_status":201,"response_body":"{}","response_headers":{"content-TYPE":"application/json","X-Only":"route"}},
+                {"path":"/inherit","response_status":200,"response_body":""}
+            ]
+        })).unwrap();
+        // 使用回环地址和动态端口，验证实际 HTTP 编码后的字段。
+        let raw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw.local_addr().unwrap();
+        let listener = crate::simulation::transport::TcpListener::new(raw, None).unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(start_http_simulation(
+            "test".into(),
+            None,
+            addr.port(),
+            String::new(),
+            "local".into(),
+            config,
+            listener,
+            shutdown,
+        ));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let get = |path: &str| client.get(format!("http://{addr}{path}")).send();
+        let custom = get("/custom").await.unwrap();
+        assert_eq!(custom.status(), StatusCode::CREATED);
+        assert_eq!(custom.headers()["content-type"], "application/json");
+        assert_eq!(custom.headers().get_all("content-type").iter().count(), 1);
+        assert_eq!(custom.headers()["x-only"], "route");
+        assert_eq!(custom.headers()["x-shared"], "global");
+        assert_eq!(custom.headers()["server"], "test-service");
+        for path in ["/", "/inherit"] {
+            let response = get(path).await.unwrap();
+            assert_eq!(response.headers()["content-type"], "text/plain");
+            assert_eq!(response.headers()["x-shared"], "global");
+            assert!(!response.headers().contains_key("x-only"));
+        }
+        let auth = get("/admin").await.unwrap();
+        assert_eq!(auth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(auth.headers()["cache-control"], "no-store");
+        assert_eq!(auth.headers()["content-type"], "text/html; charset=utf-8");
+        assert!(
+            auth.headers()["www-authenticate"]
+                .as_bytes()
+                .starts_with(b"Basic ")
+        );
+        assert_eq!(auth.headers()["x-shared"], "global");
+        assert_eq!(auth.headers()["server"], "test-service");
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
 }

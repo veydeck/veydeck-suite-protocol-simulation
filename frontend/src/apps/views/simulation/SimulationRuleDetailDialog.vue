@@ -71,7 +71,12 @@ const visibleProtocolFields = computed(() =>
     (field) =>
       !field.secret &&
       !["credentials", "key_value"].includes(field.kind) &&
-      parsedConfig.value?.[field.path] !== undefined,
+      parsedConfig.value?.[field.path] !== undefined &&
+      !(
+        isHttpRule.value &&
+        field.path === "server_header" &&
+        !parsedConfig.value?.server_header
+      ),
   ),
 );
 
@@ -128,7 +133,10 @@ const detailItems = computed(() => {
   if (isHttpRule.value && !representedPaths.has("server_header")) {
     items.push({
       label: t("app.simulation.rules.fields.serverHeader"),
-      value: t("app.simulation.rules.systemDefaultNginx"),
+      value: String(
+        parsedConfig.value?.server_header ||
+          t("app.simulation.rules.systemDefaultNginx"),
+      ),
     });
   }
   if (protocol.value === "ftp") {

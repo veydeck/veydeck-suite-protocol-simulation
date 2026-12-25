@@ -65,6 +65,7 @@ const en = {
           name: "Rule Name",
           namePlaceholder: "e.g., Custom protocol simulation rule",
           protocol: "Protocol Type",
+          responseHeaders: "Global response headers",
           serverHeader: "Server Header",
           serverHeaderPlaceholder: "e.g., nginx/1.24.0 (Ubuntu)",
           banner: "Protocol Banner",
@@ -147,6 +148,33 @@ const en = {
           guidedHint:
             "Use the protocol-aware fields below to configure behavior.",
           listHint: "Separate multiple values with commas",
+        },
+        headers: {
+          global: "Global response headers",
+          route: "Route response headers",
+          globalHint:
+            "Applies to the default page and all routes. Built-in authentication responses keep their own fields. Set Server separately above.",
+          routeHint:
+            "Unspecified fields inherit global values. Route headers override matching names regardless of case.",
+          inherited: "Inherit global headers",
+          add: "Add header",
+          name: "Name, e.g. X-Request-Id",
+          value: "Value (may be empty)",
+          invalidName:
+            "Enter a valid HTTP header name without spaces or colons.",
+          invalidValue:
+            "Use a string without line breaks or control characters.",
+          server: "Use the separate Server header field.",
+          invalidServer:
+            "Server must be non-empty, contain no control characters and use at most 255 bytes.",
+          reserved: "The HTTP engine manages this header.",
+          duplicate:
+            "Header names in this group must be unique, ignoring case.",
+          limit: "Each group supports up to 128 headers.",
+          invalidObject: "This field must be a JSON object.",
+          invalidList: "This field must be an array.",
+          unsupported:
+            "The guided form cannot represent this configuration. Continue editing the JSON.",
         },
         exploitPaths: {
           title: "Route Config",

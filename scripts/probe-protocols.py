@@ -47,12 +47,13 @@ PORTS = {
 CUSTOM = {
     "http": {
         "server_header": "nginx/1.24.0",
+        "headers": {"X-Suite": "global", "X-Source": "default"},
         "exploit_paths": [
             {
                 "path": "/probe",
                 "response_status": 403,
                 "response_body": "probe",
-                "response_headers": {"Server": "wrong"},
+                "response_headers": {"x-source": "route"},
             }
         ],
     },
@@ -211,6 +212,11 @@ def probe(name, port, config, udp=False):
             client.request("GET", path)
             response = client.getresponse()
             values.append(response.getheader("Server"))
+            if "headers" in config:
+                assert response.getheader("X-Suite") == "global"
+                assert response.getheader("X-Source") == (
+                    "route" if path == "/probe" else "default"
+                )
             response.read()
         client.close()
         assert values == [config.get("server_header", "nginx/1.24.0")] * 2, values
@@ -686,12 +692,12 @@ async def nmap_scan(args, output, mapped, configs):
         "dns": {"domain"},
     }
     for port in root.findall(".//port"):
-        key = (port.get("protocol"), int(port.get("portid")))
+        key = (port.attrib["protocol"], int(port.attrib["portid"]))
         name = expected[key]
         service = port.find("service")
         data = dict(service.attrib) if service is not None else {}
         success = (
-            port.find("state").get("state") == "open"
+            port.find("state[@state='open']") is not None
             and data.get("method") == "probed"
             and data.get("name") in aliases.get(name, {name})
         )
@@ -750,7 +756,7 @@ async def nmap_scan(args, output, mapped, configs):
         row["passed"] = (
             process.returncode == 0
             and port is not None
-            and port.find("state").get("state") == "open"
+            and port.find("state[@state='open']") is not None
             and details.get("method") == "probed"
             and details.get("name") in aliases.get(row["protocol"], {row["protocol"]})
         )
@@ -925,7 +931,8 @@ async def run_profile(args, name, configs):
             if protocol == "ssh":
                 key_path = output / "ssh-host-key"
                 if not key_path.exists():
-                    subprocess.run(
+                    await asyncio.to_thread(
+                        subprocess.run,
                         [
                             "ssh-keygen",
                             "-q",
@@ -951,8 +958,12 @@ async def run_profile(args, name, configs):
             log = (output / f"{protocol}.engine.log").open("wb")
             logs.append(log)
             processes.append(
-                subprocess.Popen(
-                    [args.engine], env=env, stdout=log, stderr=subprocess.STDOUT
+                await asyncio.to_thread(
+                    subprocess.Popen,
+                    [args.engine],
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
                 )
             )
             for transport in transports_:
@@ -978,7 +989,7 @@ async def run_profile(args, name, configs):
                 for protocol, port in PORTS.items():
                     if protocol == "snmp":
                         continue
-                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
                     writer.close()
                     await writer.wait_closed()
                 break
@@ -1003,7 +1014,8 @@ async def run_profile(args, name, configs):
                             udp,
                         )
                         row["passed"] = True
-                    except Exception as exc:
+                    # 验收矩阵需要记录每个客户端的失败，不能因单个客户端异常中断其他用例。
+                    except Exception as exc:  # noqa: BLE001
                         row.update(passed=False, error=f"{type(exc).__name__}: {exc}")
                     results.append(row)
                     print(
@@ -1059,8 +1071,8 @@ async def main(args):
         "profiles": args.profile,
     }
     if not args.skip_nmap:
-        metadata["nmap_version"] = subprocess.check_output(
-            [args.nmap, "--version"], text=True
+        metadata["nmap_version"] = await asyncio.to_thread(
+            subprocess.check_output, [args.nmap, "--version"], text=True
         )
         if args.nmap_data:
             metadata["nmap_service_probes_sha256"] = hashlib.sha256(
