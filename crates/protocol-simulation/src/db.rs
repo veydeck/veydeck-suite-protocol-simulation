@@ -1,4 +1,6 @@
-use super::models::{AuditLog, EventRequest, Instance, InstanceEndpoint, Rule, RulePackageSummary};
+use super::models::{
+    AuditLog, CaptureStatus, EventRequest, Instance, InstanceEndpoint, Rule, RulePackageSummary,
+};
 use super::rule_package::ImportedRulePackage;
 use anyhow::{Context, anyhow};
 use sqlx::SqlitePool;
@@ -521,6 +523,18 @@ pub async fn delete_rule(db: &SqlitePool, id: &str) -> anyhow::Result<bool> {
     Ok(result.rows_affected() > 0)
 }
 
+/// 一次读取可见实例的取证快照，包含空包回到空闲、提前结束等终态。
+pub async fn list_capture_statuses(db: &SqlitePool) -> anyhow::Result<Vec<CaptureStatus>> {
+    sqlx::query_as(
+        "SELECT id, pcap_status, pcap_start_time, pcap_duration_seconds, pcap_size_limited,
+                pcap_file_path, pcap_artifact_id, pcap_file_size, pcap_completed_at
+           FROM instances WHERE status != 'inactive'",
+    )
+    .fetch_all(db)
+    .await
+    .context("failed to list capture statuses")
+}
+
 pub async fn list_instances(db: &SqlitePool) -> anyhow::Result<Vec<Instance>> {
     let rows = sqlx::query_as::<_, InstanceRow>(
         r#"
@@ -731,6 +745,10 @@ pub async fn update_instance_status(
 /// 状态与相关字段一次性写入，避免删除后遗留旧时长或文件标记。
 pub enum PcapState<'a> {
     Idle,
+    Failed,
+    Saving {
+        duration_seconds: i64,
+    },
     Capturing {
         started_at: i64,
         duration_seconds: i64,
@@ -751,19 +769,36 @@ pub async fn update_pcap_state(
     id: &str,
     state: PcapState<'_>,
 ) -> anyhow::Result<Option<Instance>> {
+    write_pcap_state(db, id, state).await?;
+    get_instance(db, id).await
+}
+
+/// 保存过程中只写状态，不为中间状态重复加载实例和端点。
+pub async fn write_pcap_state(
+    db: &SqlitePool,
+    id: &str,
+    state: PcapState<'_>,
+) -> anyhow::Result<()> {
     let (artifact, size) = match &state {
         PcapState::Ready { artifact, size, .. } => (Some(*artifact), Some(*size)),
         _ => (None, None),
     };
     let (status, start, capture, file, duration, limited) = match state {
-        PcapState::Idle => (
-            "idle",
+        PcapState::Idle | PcapState::Failed => (
+            if matches!(state, PcapState::Failed) {
+                "failed"
+            } else {
+                "idle"
+            },
             None,
             None,
             None,
             super::pcap::DEFAULT_DURATION,
             false,
         ),
+        PcapState::Saving { duration_seconds } => {
+            ("saving", None, None, None, duration_seconds, false)
+        }
         PcapState::Capturing {
             started_at,
             duration_seconds,
@@ -818,7 +853,7 @@ pub async fn update_pcap_state(
     .execute(db)
     .await
     .context("failed to update pcap state")?;
-    get_instance(db, id).await
+    Ok(())
 }
 
 async fn insert_instance_log_batch(

@@ -637,11 +637,8 @@ const loadNodes = async () => {
   deployForm.value.nodeId = "local";
 };
 
-/**
- * 获取当前套件上下文中正在运行的仿真实例列表。
- * @param silent 若为 true，则启用静默加载，不展示可能导致屏幕闪烁的全局 Loading 遮罩层。这常用于静默轮询。
- */
-const loadNodeInstances = async (silent = false) => {
+/** 首次进入和手动刷新时读取完整实例及工作负载状态。 */
+const loadNodeInstances = async () => {
   if (!selectedNodeId.value) return;
   const request = ++instanceRequest;
   deploymentsLoading.value = true;
@@ -657,12 +654,12 @@ const loadNodeInstances = async (silent = false) => {
     pruneCaptureSelections();
     deploymentsReady.value = true;
     deploymentsFailed.value = false;
+    captureStatusFailed.value = false;
   } catch {
     if (request !== instanceRequest) return;
-    if (!silent || !deploymentsFailed.value)
-      notificationStore.error(
-        t("app.simulation.deployments.messages.loadInstancesFailed"),
-      );
+    notificationStore.error(
+      t("app.simulation.deployments.messages.loadInstancesFailed"),
+    );
     deploymentsFailed.value = true;
   } finally {
     if (request === instanceRequest) deploymentsLoading.value = false;
@@ -678,7 +675,7 @@ const listBusy = computed(() =>
 const listFailed = computed(() =>
   activeTab.value === "rules"
     ? rulesFailed.value || packageFailed.value
-    : deploymentsFailed.value || rulesFailed.value,
+    : deploymentsFailed.value || rulesFailed.value || captureStatusFailed.value,
 );
 function refreshTab() {
   if (activeTab.value === "rules") {
@@ -725,19 +722,21 @@ function selectCaptureDuration(
   if (typeof value === "number") captureDurations.value[instanceId] = value;
 }
 
+/** 保存失败后可直接重新取证，与空闲行共用时长选择。 */
+const canStartCapture = (row: SimInstance) =>
+  row.pcapStatus === "idle" || row.pcapStatus === "failed";
+
 /** 刷新保留空闲行的选择，删除成品或重新部署后恢复默认值。 */
 function pruneCaptureSelections() {
   const idle = new Set(
-    instances.value
-      .filter((item) => item.pcapStatus === "idle")
-      .map((item) => item.instanceId),
+    instances.value.filter(canStartCapture).map((item) => item.instanceId),
   );
   for (const id of Object.keys(captureDurations.value)) {
     if (!idle.has(id)) delete captureDurations.value[id];
   }
 }
 
-/** 格式化时长，服务端领取文件期间进度停在本次上限。 */
+/** 统一展示当前取证进度和本次时限。 */
 function formatCaptureTime(seconds: number) {
   return [Math.floor(seconds / 60), seconds % 60]
     .map((n) => String(n).padStart(2, "0"))
@@ -787,12 +786,92 @@ const applyInstanceUpdate = (updated: SimInstance) => {
   pruneCaptureSelections();
 };
 
+/** 本地到时只表示等待确认，下载和解析始终以后端成品为准。 */
+function isCaptureStopping(row: SimInstance) {
+  return (
+    row.pcapStatus === "capturing" &&
+    (isTogglingPcap(row.instanceId) ||
+      (row.pcapStartTime != null &&
+        nowSec.value >= row.pcapStartTime + row.pcapDurationSeconds))
+  );
+}
+
 const isCaptureActive = (row: SimInstance) =>
-  row.pcapStatus === "capturing" && !!row.pcapStartTime;
+  row.pcapStatus === "capturing" &&
+  row.pcapStartTime != null &&
+  !isCaptureStopping(row);
 
 const isCaptureStarting = (row: SimInstance) =>
-  (row.pcapStatus === "idle" && isTogglingPcap(row.instanceId)) ||
-  (row.pcapStatus === "capturing" && !row.pcapStartTime);
+  (canStartCapture(row) && isTogglingPcap(row.instanceId)) ||
+  (row.pcapStatus === "capturing" && row.pcapStartTime == null);
+
+const captureStatusFailed = ref(false);
+let captureRefreshPending = false;
+let nextCaptureRefresh = 0;
+
+/** 全表共用一个请求。到期、手动停止或保存期间每秒确认，其余时间每五秒检查文件上限。 */
+async function refreshCaptureStatuses() {
+  if (
+    activeTab.value !== "deployments" ||
+    deploymentsLoading.value ||
+    captureRefreshPending
+  )
+    return;
+  const pending = instances.value.filter(
+    (row) => row.pcapStatus === "capturing" || row.pcapStatus === "saving",
+  );
+  if (!pending.length) return;
+  const finishing = pending.some(
+    (row) => row.pcapStatus === "saving" || isCaptureStopping(row),
+  );
+  if (!finishing && nowSec.value < nextCaptureRefresh) return;
+
+  nextCaptureRefresh = nowSec.value + 5;
+  captureRefreshPending = true;
+  const request = instanceRequest;
+  try {
+    const result = await simulationApi.listCaptureStatuses();
+    if (request !== instanceRequest || activeTab.value !== "deployments")
+      return;
+    if (!result.success || !result.data) throw new Error();
+    const statuses = new Map(
+      result.data.map((item) => [item.instanceId, item]),
+    );
+    // 其他窗口已下线的实例不会再返回，避免其旧会话让轮询永远继续。
+    if (instances.value.some((row) => !statuses.has(row.instanceId))) {
+      instances.value = instances.value.filter((row) =>
+        statuses.has(row.instanceId),
+      );
+      selectedInstanceIds.value = selectedInstanceIds.value.filter((id) =>
+        statuses.has(id),
+      );
+    }
+    for (const row of instances.value) {
+      const status = statuses.get(row.instanceId);
+      // 手动操作自行处理终态和通知，长时间的停止请求仍可展示保存进度。
+      if (
+        !status ||
+        (isTogglingPcap(row.instanceId) && status.pcapStatus !== "saving")
+      )
+        continue;
+      if (status.pcapStatus === "failed" && row.pcapStatus !== "failed")
+        notifyCaptureSaveFailure(row);
+      Object.assign(row, status);
+    }
+    pruneCaptureSelections();
+    captureStatusFailed.value = false;
+  } catch {
+    if (request !== instanceRequest || activeTab.value !== "deployments")
+      return;
+    if (!captureStatusFailed.value)
+      notificationStore.error(
+        t("app.simulation.forensic.messages.statusFailed"),
+      );
+    captureStatusFailed.value = true;
+  } finally {
+    captureRefreshPending = false;
+  }
+}
 
 /**
  * 下发指令开始对目标协议仿真实例进行流量取证（PCAP 包捕获）
@@ -828,13 +907,14 @@ const handleStartCapture = async (row: SimInstance) => {
   }
 };
 
-/**
- * 下发指令停止当前实例的抓包取证行为。
- * 包含对空包（文件体积不满足 24 字节链路帧底线）的拦截设计。
- * 如果检测到生成的是空 PCAP（触发后台状态变更为 idle，信标重置），将弹出警告说明流量全空；
- * 否则等待后台同步停止抓包并落盘为可下载文件。
- * @param row 目标仿真运行实例
- */
+/** 手动停止和到时自动结束共用保存失败提示。 */
+function notifyCaptureSaveFailure(row: SimInstance) {
+  notificationStore.error(
+    t("app.simulation.forensic.messages.saveFailed", { name: row.ruleName }),
+  );
+}
+
+/** 只在文件写入成功后提示已保存，空包和无法保存分别反馈。 */
 const handleStopCapture = async (row: SimInstance) => {
   if (isTogglingPcap(row.instanceId)) return;
   setPcapToggling(row.instanceId, true);
@@ -845,11 +925,22 @@ const handleStopCapture = async (row: SimInstance) => {
       if (res.data.pcapStatus === "idle") {
         const message = t("app.simulation.forensic.messages.emptyPcap");
         notificationStore.warning(message);
-      } else {
+      } else if (res.data.pcapStatus === "ready") {
         notificationStore.success(
           t("app.simulation.forensic.messages.stopSuccess"),
         );
+      } else if (res.data.pcapStatus === "failed") {
+        notifyCaptureSaveFailure(row);
       }
+    } else if (
+      res.messageKey === "app.simulation.forensic.messages.saveFailed"
+    ) {
+      applyInstanceUpdate({
+        ...row,
+        pcapStatus: "failed",
+        pcapStartTime: undefined,
+      });
+      notifyCaptureSaveFailure(row);
     } else {
       notificationStore.error(
         res.message || t("app.simulation.forensic.messages.stopFailed"),
@@ -926,26 +1017,9 @@ onMounted(() => {
   void loadRules();
   void loadNodeInstances();
 
-  // 活动期间定期刷新以发现提前达到文件上限的会话，到期时立即刷新。
-  let nextCaptureRefresh = 0;
   timerId = setInterval(() => {
     nowSec.value = Math.floor(Date.now() / 1000);
-    if (
-      activeTab.value !== "deployments" ||
-      deploymentsLoading.value ||
-      togglingPcapInstanceIds.value.length
-    )
-      return;
-    const captures = instances.value.filter(isCaptureActive);
-    if (!captures.length) return;
-    const due = captures.some(
-      (row) =>
-        nowSec.value === (row.pcapStartTime ?? 0) + row.pcapDurationSeconds,
-    );
-    if (due || nowSec.value >= nextCaptureRefresh) {
-      nextCaptureRefresh = nowSec.value + 5;
-      void loadNodeInstances(true);
-    }
+    void refreshCaptureStatuses();
   }, 1000);
 });
 
@@ -2216,7 +2290,7 @@ const handleDownloadResponse = (event: Event) => {
               <template #rule="{ row }">
                 <div class="rule-name-cell" data-ui="rule-name-cell">
                   <span
-                    v-if="toInstance(row).pcapStatus === 'capturing'"
+                    v-if="isCaptureActive(toInstance(row))"
                     class="capturing-row-indicator"
                     :title="t('app.simulation.forensic.liveRecording')"
                   ></span>
@@ -2259,7 +2333,21 @@ const handleDownloadResponse = (event: Event) => {
               </template>
               <template #forensic="{ row }">
                 <div class="forensic-cell">
-                  <template v-if="isCaptureActive(toInstance(row))">
+                  <span
+                    v-if="row.pcapStatus === 'saving'"
+                    role="status"
+                    data-ui="capture-saving"
+                  >
+                    {{ t("app.simulation.forensic.saving") }}
+                  </span>
+                  <span
+                    v-else-if="isCaptureStopping(toInstance(row))"
+                    role="status"
+                    data-ui="capture-stopping"
+                  >
+                    {{ t("app.simulation.forensic.stopping") }}
+                  </span>
+                  <template v-else-if="isCaptureActive(toInstance(row))">
                     <div class="capturing-wrapper">
                       <div
                         class="live-pulse-bars"
@@ -2274,8 +2362,6 @@ const handleDownloadResponse = (event: Event) => {
                         type="danger"
                         size="small"
                         data-ui="stop-forensic"
-                        :loading="isTogglingPcap(toInstance(row).instanceId)"
-                        :disabled="isTogglingPcap(toInstance(row).instanceId)"
                         @click="handleStopCapture(toInstance(row))"
                       >
                         {{ t("app.simulation.forensic.stopBtn") }} ({{

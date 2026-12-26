@@ -130,6 +130,8 @@ async function check(browser, locale, colorScheme, width, height) {
       });
     const ok = (data) => route.fulfill({ json: { success: true, data } });
     const fail = () => route.fulfill({ status: 503, json: { success: false } });
+    if (uri === "/api/instances/pcap/status")
+      return ok(includeSecond ? [row, second] : [row]);
     if (uri === "/api/instances")
       return failed ? fail() : ok(includeSecond ? [row, second] : [row]);
     if (uri === "/api/rules") {
@@ -233,8 +235,106 @@ async function check(browser, locale, colorScheme, width, height) {
   await expect(ui("rule-package-upload")).toBeEnabled();
   await checkHttpHeaders(page, ui, rules, en);
   await checkAnalysis(page, row, en);
+  await checkCapturePolling(page, ui, row, en);
   assert.deepEqual(errors, []);
   await page.close();
+}
+
+/** 用虚拟时钟跳过到期秒，验证十五个实例共用一次查询且终态停止轮询。 */
+async function checkCapturePolling(page, ui, sample, en) {
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  await page.clock.install({ time: new Date(start - 10000) });
+  await page.clock.pauseAt(new Date(start));
+  const rows = Array.from({ length: 15 }, (_, index) => ({
+    ...sample,
+    id: "poll-" + index,
+    ruleName: "Test " + index,
+    pcapStatus: "capturing",
+    pcapStartTime: start / 1000 - 292,
+    pcapSizeLimited: false,
+    pcapFilePath: null,
+    pcapArtifactId: null,
+  }));
+  let lists = 0,
+    polls = 0;
+  await page.route("**/api/instances", (route) => {
+    lists++;
+    return route.fulfill({ json: { success: true, data: rows } });
+  });
+  await page.route("**/api/instances/pcap/status", (route) => {
+    polls++;
+    if (polls === 5 || polls === 6)
+      return route.fulfill({ status: 503, json: { success: false } });
+    const data = rows.map(
+      ({
+        id,
+        pcapStatus,
+        pcapStartTime,
+        pcapDurationSeconds,
+        pcapFilePath,
+        pcapSizeLimited,
+      }) => ({
+        id,
+        pcapStatus,
+        pcapStartTime,
+        pcapDurationSeconds,
+        pcapFilePath,
+        pcapSizeLimited,
+      }),
+    );
+    return route.fulfill({ json: { success: true, data } });
+  });
+  await page.goto("https://suite.invalid/");
+  await expect(ui("stop-forensic")).toHaveCount(15);
+  await page.clock.runFor(1000);
+  await expect.poll(() => polls).toBe(1);
+  await page.clock.runFor(4000);
+  assert.equal(polls, 1);
+  await page.clock.runFor(1000);
+  await expect.poll(() => polls).toBe(2);
+  await page.clock.fastForward(3000);
+  await expect(ui("capture-stopping")).toHaveCount(15);
+  await expect(ui("capture-stopping").first()).toHaveText(
+    en ? "Stopping…" : "正在结束…",
+  );
+  await expect(ui("stop-forensic")).toHaveCount(0);
+  await expect(
+    page.locator(".live-pulse-bars, .capturing-row-indicator"),
+  ).toHaveCount(0);
+  await expect.poll(() => polls).toBe(3);
+  for (const row of rows)
+    Object.assign(row, { pcapStatus: "saving", pcapStartTime: null });
+  await page.clock.runFor(1000);
+  await expect(ui("capture-saving")).toHaveCount(15);
+  await expect(ui("capture-saving").first()).toHaveText(
+    en ? "Saving…" : "正在保存…",
+  );
+  await expect(ui("download-pcap")).toHaveCount(0);
+  assert.equal(polls, 4);
+  // 连续失败保留保存状态，只报告一次，恢复后移除已从其他窗口下线的实例。
+  const failure = page.getByText(
+    /Could not load capture progress|无法获取取证进度/,
+  );
+  await page.clock.runFor(1000);
+  await expect(failure).toHaveCount(1);
+  await page.clock.runFor(1000);
+  await expect.poll(() => polls).toBe(6);
+  await expect(ui("capture-saving")).toHaveCount(15);
+  await expect(failure).toHaveCount(1);
+  rows.pop();
+  for (const row of rows)
+    Object.assign(row, { pcapStatus: "ready", pcapFilePath: row.id + ".pcap" });
+  Object.assign(rows[0], { pcapStatus: "idle", pcapFilePath: null });
+  Object.assign(rows[1], { pcapStatus: "failed", pcapFilePath: null });
+  await page.clock.runFor(1000);
+  await expect(ui("download-pcap")).toHaveCount(12);
+  await expect(ui("start-forensic")).toHaveCount(2);
+  await expect(
+    page.getByText(/Could not save the PCAP|PCAP 文件保存失败/),
+  ).toBeVisible();
+  await page.clock.runFor(10000);
+  assert.equal(polls, 7);
+  assert.equal(lists, 1);
 }
 
 /** 验证每个实例独立选择时长、服务端计时、提前结束和成品删除。 */
@@ -451,7 +551,7 @@ async function checkHttpHeaders(page, ui, rules, en) {
     await check(browser, "en-US", "dark", 960, 610);
     await check(browser, "zh-CN", "light", 1200, 750);
     console.log(
-      "PASS: 首次重试、刷新勾选、审计列表、请求去重、双主题、中英文布局、HTTP 响应头、抓包时长和原生附件下载",
+      "PASS: 首次重试、刷新勾选、审计列表、请求去重、双主题、中英文布局、HTTP 响应头、抓包时长、15 实例到期与保存轮询、异常恢复和原生附件下载",
     );
   } finally {
     await browser.close();

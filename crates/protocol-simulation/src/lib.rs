@@ -126,6 +126,10 @@ impl AppState {
             .await
             .with_context(|| format!("failed to open sqlite database {}", db_path.display()))?;
         db::init(&db).await?;
+        // Agent 仅能交付一次文件流，进程重启后中断的保存不能再次领取。
+        sqlx::query("UPDATE instances SET pcap_status='failed', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE pcap_status='saving'")
+            .execute(&db)
+            .await?;
         // 已有成品保留原路径，单次补齐稳定标识，避免重启后重复导入。
         let existing = sqlx::query_as::<_, (String, String)>(
             "SELECT id,pcap_file_path FROM instances

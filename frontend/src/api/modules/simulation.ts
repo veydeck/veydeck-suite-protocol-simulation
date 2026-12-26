@@ -113,8 +113,20 @@ export interface SimRule {
   updatedAt: string;
 }
 
-export interface SimInstance {
+/** 实例列表和轻量取证查询共用的可更新字段。 */
+interface CaptureStatus {
   instanceId: string;
+  pcapStatus: "idle" | "capturing" | "saving" | "ready" | "failed";
+  pcapStartTime?: number;
+  pcapDurationSeconds: number;
+  pcapSizeLimited: boolean;
+  pcapArtifactId?: string;
+  pcapFileSize?: number;
+  pcapCompletedAt?: number;
+  pcapFilePath?: string;
+}
+
+export interface SimInstance extends CaptureStatus {
   nodeId: string;
   ruleId: number;
   ruleName: string;
@@ -123,14 +135,6 @@ export interface SimInstance {
   endpoints: SuiteEndpoint[];
   status: "active" | "inactive" | "error";
   errorMessage?: string;
-  pcapStatus: "idle" | "capturing" | "ready";
-  pcapStartTime?: number;
-  pcapDurationSeconds: number;
-  pcapSizeLimited: boolean;
-  pcapArtifactId?: string;
-  pcapFileSize?: number;
-  pcapCompletedAt?: number;
-  pcapFilePath?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -206,22 +210,25 @@ type SuiteRule = {
   updatedAt: string;
 };
 
-type SuiteInstance = {
+type SuiteCaptureStatus = {
   id: string;
+  pcapStatus: CaptureStatus["pcapStatus"];
+  pcapStartTime: number | null;
+  pcapDurationSeconds: number;
+  pcapSizeLimited: boolean;
+  pcapArtifactId: string | null;
+  pcapFileSize: number | null;
+  pcapCompletedAt: number | null;
+  pcapFilePath: string | null;
+};
+
+type SuiteInstance = SuiteCaptureStatus & {
   ruleId: string;
   ruleName: string;
   protocol: string;
   endpoints: SuiteEndpoint[];
   status: string;
   errorMessage?: string | null;
-  pcapStatus?: "idle" | "capturing" | "ready";
-  pcapStartTime?: number | null;
-  pcapDurationSeconds: number;
-  pcapSizeLimited: boolean;
-  pcapArtifactId?: string;
-  pcapFileSize?: number;
-  pcapCompletedAt?: number;
-  pcapFilePath?: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -332,12 +339,27 @@ function mapRule(rule: SuiteRule): SimRule {
   };
 }
 
+/** 显式清空已失效的时间和成品字段，防止局部更新沿用上一次取证结果。 */
+function mapCaptureStatus(instance: SuiteCaptureStatus): CaptureStatus {
+  return {
+    instanceId: instance.id,
+    pcapStatus: instance.pcapStatus,
+    pcapStartTime: instance.pcapStartTime ?? undefined,
+    pcapDurationSeconds: instance.pcapDurationSeconds,
+    pcapSizeLimited: instance.pcapSizeLimited,
+    pcapArtifactId: instance.pcapArtifactId ?? undefined,
+    pcapFileSize: instance.pcapFileSize ?? undefined,
+    pcapCompletedAt: instance.pcapCompletedAt ?? undefined,
+    pcapFilePath: instance.pcapFilePath ?? undefined,
+  };
+}
+
 function mapInstance(instance: SuiteInstance): SimInstance {
   const mainEndpoint =
     instance.endpoints.find((endpoint) => endpoint.endpointId === "main") ||
     instance.endpoints[0];
   return {
-    instanceId: instance.id,
+    ...mapCaptureStatus(instance),
     nodeId: "local",
     ruleId: rememberRuleId(instance.ruleId),
     ruleName: instance.ruleName,
@@ -351,14 +373,6 @@ function mapInstance(instance: SuiteInstance): SimInstance {
           ? "error"
           : "inactive",
     errorMessage: instance.errorMessage || undefined,
-    pcapStatus: instance.pcapStatus ?? "idle",
-    pcapStartTime: instance.pcapStartTime ?? undefined,
-    pcapDurationSeconds: instance.pcapDurationSeconds,
-    pcapSizeLimited: instance.pcapSizeLimited,
-    pcapArtifactId: instance.pcapArtifactId ?? undefined,
-    pcapFileSize: instance.pcapFileSize ?? undefined,
-    pcapCompletedAt: instance.pcapCompletedAt ?? undefined,
-    pcapFilePath: instance.pcapFilePath ?? undefined,
     createdAt: instance.createdAt,
     updatedAt: instance.updatedAt,
   };
@@ -517,6 +531,16 @@ export const simulationApi = {
             .filter((instance) => instance.status !== "inactive"),
         }
       : fail<SimInstance[]>(res);
+  },
+  /** 一次读取当前套件的取证进度，不触发完整实例刷新。 */
+  async listCaptureStatuses(): Promise<ApiEnvelope<CaptureStatus[]>> {
+    const res = await request<SuiteCaptureStatus[]>(
+      apiUrl("/api/instances/pcap/status"),
+      { cache: "no-store", signal: AbortSignal.timeout(10000) },
+    );
+    return res.success && res.data
+      ? { success: true, data: res.data.map(mapCaptureStatus) }
+      : fail<CaptureStatus[]>(res);
   },
   async listInstanceAuditLogs(
     instanceId: string,

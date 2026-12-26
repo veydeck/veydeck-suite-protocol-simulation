@@ -59,6 +59,21 @@ pub struct Instance {
     pub updated_at: String,
 }
 
+/// 轮询时只传取证进度和成品信息，不返回工作负载、端点或 Agent 会话标识。
+#[derive(Debug, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureStatus {
+    pub id: String,
+    pub pcap_status: String,
+    pub pcap_start_time: Option<i64>,
+    pub pcap_duration_seconds: i64,
+    pub pcap_size_limited: bool,
+    pub pcap_file_path: Option<String>,
+    pub pcap_artifact_id: Option<String>,
+    pub pcap_file_size: Option<i64>,
+    pub pcap_completed_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceEndpoint {

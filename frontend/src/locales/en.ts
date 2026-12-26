@@ -411,6 +411,8 @@ const en = {
         limitHint: "Capture stops automatically at 512 MiB.",
         startBtn: "Start",
         stopBtn: "Stop",
+        stopping: "Stopping…",
+        saving: "Saving…",
         downloadBtn: "Download",
         deleteTip:
           "Delete this instance’s PCAP file? This cannot be undone. Downloaded copies are unaffected.",
@@ -423,12 +425,14 @@ const en = {
           startFailed: "Failed to start capture",
           stopSuccess: "Capture stopped and PCAP file saved",
           stopFailed: "Failed to stop capture",
+          statusFailed:
+            "Could not load capture progress. Retrying automatically.",
+          saveFailed:
+            "Could not save the PCAP file for {name}. Check available storage and start a new capture.",
           deleteSuccess: "PCAP file deleted",
           deleteFailed: "Failed to delete PCAP file",
           emptyPcap:
             "No traffic captured during this forensic period, no packets available.",
-          stopCommandSent:
-            "Stop command dispatched, extracting capture data...",
         },
       },
     },

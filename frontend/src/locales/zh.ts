@@ -389,6 +389,8 @@ const zh: typeof en = {
         limitHint: "单次抓包最多 512 MiB，达到上限时自动停止。",
         startBtn: "开启取证",
         stopBtn: "停止取证",
+        stopping: "正在结束…",
+        saving: "正在保存…",
         downloadBtn: "下载",
         deleteTip:
           "确定删除此实例的 PCAP 文件吗？删除后无法恢复，已下载的副本不受影响。",
@@ -401,10 +403,12 @@ const zh: typeof en = {
           startFailed: "开启抓包失败",
           stopSuccess: "已停止抓包并保存 PCAP 文件",
           stopFailed: "停止抓包失败",
+          statusFailed: "无法获取取证进度，将自动重试",
+          saveFailed:
+            "「{name}」的 PCAP 文件保存失败，请检查存储空间后重新取证",
           deleteSuccess: "已删除 PCAP 文件",
           deleteFailed: "删除 PCAP 文件失败",
           emptyPcap: "该取证时段内未捕获到任何网络交互，无流量数据",
-          stopCommandSent: "停止指令已发送，正在提取抓包数据...",
         },
       },
     },
