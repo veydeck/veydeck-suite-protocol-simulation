@@ -1,5 +1,5 @@
 name: Publish Image
-run-name: Publish veydeck/protocol-simulation:0.1.0-alpha.5
+run-name: Publish veydeck/protocol-simulation:0.1.0-alpha.6
 
 on:
   workflow_dispatch:

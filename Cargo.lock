@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-simulation"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -2355,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-simulation-common"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "http",
  "serde",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-simulation-engine"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "anyhow",
  "axum",
